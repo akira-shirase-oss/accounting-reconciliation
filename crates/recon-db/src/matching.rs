@@ -14,11 +14,10 @@ use recon_domain::line::{ActorKind, ExceptionKind};
 use recon_domain::matching::{BalancedMatch, ScoreBreakdown, Tier};
 use recon_domain::{ClientId, Currency, Date, DocumentId, FirmId, LineId, Money};
 use serde::Serialize;
-use sqlx::{PgConnection, PgPool, Row};
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::DbError;
-use crate::decisions;
 
 /// The lines of one chunk commit (D-033).
 pub const CHUNK_LINES: usize = 500;
@@ -711,7 +710,7 @@ pub async fn commit_chunk(
     if decided.is_empty() {
         return Ok(ChunkReport::default());
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::decisions::DecisionTx::begin(pool, lease.firm, lease.client).await?;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET LOCAL statement_timeout = '{}ms'",
         millis(statement_timeout)
@@ -1182,7 +1181,20 @@ pub async fn commit_chunk(
             })?,
         });
     }
-    insert_decisions(&mut tx, lease, &pending).await?;
+    let rows: Vec<crate::decisions::DecisionRow<'_>> = pending
+        .iter()
+        .map(|d| crate::decisions::DecisionRow {
+            subject_kind: d.subject_kind,
+            subject_id: d.subject_id,
+            from_state: d.from_state,
+            to_state: d.to_state,
+            actor_kind: d.actor_kind,
+            actor_ref: d.actor_ref.as_str(),
+            reason_code: d.reason_code.as_str(),
+            evidence: d.evidence.as_slice(),
+        })
+        .collect();
+    crate::decisions::insert_many(&mut tx, lease.firm, lease.client, Some(lease.id), &rows).await?;
 
     // (g) The cursor and counters advance in this same transaction (D-033).
     let last_seq = decided.last().map_or(0, |d| d.seq);
@@ -1210,71 +1222,6 @@ pub async fn commit_chunk(
     }
     tx.commit().await?;
     Ok(report)
-}
-
-/// All of a chunk's decisions in one statement; the chain trigger orders them.
-async fn insert_decisions(
-    tx: &mut PgConnection,
-    lease: &JobLease,
-    pending: &[PendingDecision],
-) -> Result<(), DbError> {
-    if pending.is_empty() {
-        return Ok(());
-    }
-    sqlx::query(
-        "INSERT INTO recon.decision_log
-             (firm_id, client_id, id, subject_kind, subject_id, from_state, to_state,
-              actor_kind, actor_ref, reason_code, evidence, engine_version, job_id)
-         SELECT $1, $2, u.id, u.sk, u.sid, u.fs, u.ts, u.ak, u.ar, u.rc, u.ev, $3, $4
-           FROM ROWS FROM (
-                pg_catalog.unnest($5::uuid[]), pg_catalog.unnest($6::text[]),
-                pg_catalog.unnest($7::uuid[]), pg_catalog.unnest($8::text[]),
-                pg_catalog.unnest($9::text[]), pg_catalog.unnest($10::text[]),
-                pg_catalog.unnest($11::text[]), pg_catalog.unnest($12::text[]),
-                pg_catalog.unnest($13::bytea[]))
-                AS u(id, sk, sid, fs, ts, ak, ar, rc, ev)",
-    )
-    .bind(lease.firm.as_uuid())
-    .bind(lease.client.as_uuid())
-    .bind(decisions::engine_version())
-    .bind(lease.id)
-    .bind(pending.iter().map(|_| Uuid::now_v7()).collect::<Vec<_>>())
-    .bind(
-        pending
-            .iter()
-            .map(|d| d.subject_kind.code())
-            .collect::<Vec<_>>(),
-    )
-    .bind(pending.iter().map(|d| d.subject_id).collect::<Vec<_>>())
-    .bind(pending.iter().map(|d| d.from_state).collect::<Vec<_>>())
-    .bind(pending.iter().map(|d| d.to_state).collect::<Vec<_>>())
-    .bind(
-        pending
-            .iter()
-            .map(|d| d.actor_kind.code())
-            .collect::<Vec<_>>(),
-    )
-    .bind(
-        pending
-            .iter()
-            .map(|d| d.actor_ref.as_str())
-            .collect::<Vec<_>>(),
-    )
-    .bind(
-        pending
-            .iter()
-            .map(|d| d.reason_code.as_str())
-            .collect::<Vec<_>>(),
-    )
-    .bind(
-        pending
-            .iter()
-            .map(|d| d.evidence.as_slice())
-            .collect::<Vec<_>>(),
-    )
-    .execute(&mut *tx)
-    .await?;
-    Ok(())
 }
 
 /// Completes the job: the whole snapshot decided and the engine run's digest recorded

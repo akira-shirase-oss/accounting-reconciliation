@@ -280,7 +280,7 @@ fn evidence(value: &impl Serialize) -> Result<Vec<u8>, DbError> {
     reason = "a decision row's own columns; bundling them hides the audit's shape"
 )]
 async fn decide(
-    tx: &mut Transaction<'_, Postgres>,
+    tx: &mut crate::decisions::DecisionTx<'_>,
     firm: FirmId,
     client: ClientId,
     kind: SubjectKind,
@@ -293,7 +293,7 @@ async fn decide(
 ) -> Result<(), DbError> {
     let user_ref = user.to_string();
     decisions::insert(
-        tx.as_mut(),
+        tx,
         firm,
         &NewDecision {
             client,
@@ -381,15 +381,15 @@ pub async fn approve(
     expected_version: i64,
     needs_four_eyes: bool,
 ) -> Result<Approved, ReviewError> {
-    let mut tx = pool.begin().await?;
-    let m = lock_match(&mut tx, firm, client, match_id)
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
+    let m = lock_match(tx.tx_mut(), firm, client, match_id)
         .await?
         .ok_or(ReviewError::NotFound)?;
-    let covered = match_lines(&mut tx, firm, match_id).await?;
-    if any_period_closed(&mut tx, firm, &covered).await? {
+    let covered = match_lines(tx.tx_mut(), firm, match_id).await?;
+    if any_period_closed(tx.tx_mut(), firm, &covered).await? {
         return Err(ReviewError::PeriodClosed);
     }
-    still_proposed(&mut tx, firm, client, &m, match_id, expected_version).await?;
+    still_proposed(tx.tx_mut(), firm, client, &m, match_id, expected_version).await?;
 
     let evidence_body = evidence(&ReviewEvidence {
         subject: match_id,
@@ -452,7 +452,7 @@ pub async fn approve(
     if moved != 1 {
         return Err(ReviewError::Conflict(
             "the match changed; reload it",
-            winner_of(&mut tx, firm, client, SubjectKind::Match, match_id).await?,
+            winner_of(tx.tx_mut(), firm, client, SubjectKind::Match, match_id).await?,
         ));
     }
     let lines = sqlx::query(
@@ -524,15 +524,15 @@ pub async fn reject(
     user: Uuid,
     expected_version: i64,
 ) -> Result<(), ReviewError> {
-    let mut tx = pool.begin().await?;
-    let m = lock_match(&mut tx, firm, client, match_id)
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
+    let m = lock_match(tx.tx_mut(), firm, client, match_id)
         .await?
         .ok_or(ReviewError::NotFound)?;
-    let covered = match_lines(&mut tx, firm, match_id).await?;
-    if any_period_closed(&mut tx, firm, &covered).await? {
+    let covered = match_lines(tx.tx_mut(), firm, match_id).await?;
+    if any_period_closed(tx.tx_mut(), firm, &covered).await? {
         return Err(ReviewError::PeriodClosed);
     }
-    still_proposed(&mut tx, firm, client, &m, match_id, expected_version).await?;
+    still_proposed(tx.tx_mut(), firm, client, &m, match_id, expected_version).await?;
     let moved = sqlx::query(
         "UPDATE recon.matches SET status = 'rejected', row_version = row_version + 1
           WHERE firm_id = $1 AND client_id = $2 AND id = $3 AND status = 'proposed'
@@ -548,7 +548,7 @@ pub async fn reject(
     if moved != 1 {
         return Err(ReviewError::Conflict(
             "the match changed; reload it",
-            winner_of(&mut tx, firm, client, SubjectKind::Match, match_id).await?,
+            winner_of(tx.tx_mut(), firm, client, SubjectKind::Match, match_id).await?,
         ));
     }
     // The match is finished; deleting its document rows returns their allocated parts.
@@ -638,7 +638,7 @@ pub async fn exclude(
     reason: ExcludeReason,
     note: Option<&str>,
 ) -> Result<i64, ReviewError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
     let row = sqlx::query(
         "SELECT status, row_version FROM recon.statement_lines
           WHERE firm_id = $1 AND client_id = $2 AND id = $3 FOR UPDATE",
@@ -651,7 +651,7 @@ pub async fn exclude(
     .ok_or(ReviewError::NotFound)?;
     let status: String = row.try_get("status")?;
     let version: i64 = row.try_get("row_version")?;
-    if any_period_closed(&mut tx, firm, &[line.as_uuid()]).await? {
+    if any_period_closed(tx.tx_mut(), firm, &[line.as_uuid()]).await? {
         return Err(ReviewError::PeriodClosed);
     }
     if status == "proposed" {
@@ -662,13 +662,13 @@ pub async fn exclude(
     if !matches!(status.as_str(), "unreviewed" | "exception") {
         return Err(ReviewError::Conflict(
             "the line was already decided",
-            winner_of(&mut tx, firm, client, SubjectKind::Line, line.as_uuid()).await?,
+            winner_of(tx.tx_mut(), firm, client, SubjectKind::Line, line.as_uuid()).await?,
         ));
     }
     if version != expected_version {
         return Err(ReviewError::Conflict(
             "the line changed; reload it",
-            winner_of(&mut tx, firm, client, SubjectKind::Line, line.as_uuid()).await?,
+            winner_of(tx.tx_mut(), firm, client, SubjectKind::Line, line.as_uuid()).await?,
         ));
     }
     let from = if status == "exception" {
@@ -735,7 +735,7 @@ pub async fn manual_match(
     if documents.is_empty() {
         return Err(ReviewError::Refused("a manual match needs a document"));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
     let row = sqlx::query(
         "SELECT status, amount_minor, currency FROM recon.statement_lines
           WHERE firm_id = $1 AND client_id = $2 AND id = $3 FOR UPDATE",
@@ -747,13 +747,13 @@ pub async fn manual_match(
     .await?
     .ok_or(ReviewError::NotFound)?;
     let status: String = row.try_get("status")?;
-    if any_period_closed(&mut tx, firm, &[line.as_uuid()]).await? {
+    if any_period_closed(tx.tx_mut(), firm, &[line.as_uuid()]).await? {
         return Err(ReviewError::PeriodClosed);
     }
     if !matches!(status.as_str(), "unreviewed" | "exception") {
         return Err(ReviewError::Conflict(
             "only an unreviewed or exception line takes a manual match",
-            winner_of(&mut tx, firm, client, SubjectKind::Line, line.as_uuid()).await?,
+            winner_of(tx.tx_mut(), firm, client, SubjectKind::Line, line.as_uuid()).await?,
         ));
     }
     let currency = Currency::from_code(row.try_get::<&str, _>("currency")?)
@@ -800,7 +800,7 @@ pub async fn manual_match(
             return Err(match holder {
                 Some(m) => ReviewError::Conflict(
                     "a document is fully allocated",
-                    winner_of(&mut tx, firm, client, SubjectKind::Match, m).await?,
+                    winner_of(tx.tx_mut(), firm, client, SubjectKind::Match, m).await?,
                 ),
                 None => ReviewError::Refused("a document is fully allocated"),
             });
@@ -975,7 +975,7 @@ pub async fn acknowledge(
     line: LineId,
     user: Uuid,
 ) -> Result<(), ReviewError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
     let status = sqlx::query_scalar::<_, String>(
         "SELECT status FROM recon.statement_lines
           WHERE firm_id = $1 AND client_id = $2 AND id = $3 FOR UPDATE",
@@ -986,13 +986,13 @@ pub async fn acknowledge(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(ReviewError::NotFound)?;
-    if any_period_closed(&mut tx, firm, &[line.as_uuid()]).await? {
+    if any_period_closed(tx.tx_mut(), firm, &[line.as_uuid()]).await? {
         return Err(ReviewError::PeriodClosed);
     }
     if status != "exception" {
         return Err(ReviewError::Conflict(
             "only an exception is acknowledged",
-            winner_of(&mut tx, firm, client, SubjectKind::Line, line.as_uuid()).await?,
+            winner_of(tx.tx_mut(), firm, client, SubjectKind::Line, line.as_uuid()).await?,
         ));
     }
     let marked = sqlx::query(
@@ -1009,7 +1009,7 @@ pub async fn acknowledge(
     if marked == 0 {
         return Err(ReviewError::Conflict(
             "the exception was already acknowledged",
-            winner_of(&mut tx, firm, client, SubjectKind::Line, line.as_uuid()).await?,
+            winner_of(tx.tx_mut(), firm, client, SubjectKind::Line, line.as_uuid()).await?,
         ));
     }
     let kind: String = sqlx::query_scalar(

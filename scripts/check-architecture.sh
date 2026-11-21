@@ -26,6 +26,20 @@ tree_of() {
   cargo tree --locked -p "$1" -e normal,build --prefix none --format '{p}' | awk '{print $1}' | sort -u
 }
 
+# The same tree minus recon-model's subtree: an HTTP client is sanctioned only
+# through the model port (D-024), so the client checks look everywhere else —
+# reqwest via recon-model is fine; reqwest via any other path is not. --prune
+# refuses a spec absent from the tree, so it is added only when the crate
+# actually reaches the model port.
+prune_model() {
+  if tree_of "$1" | grep -qx 'recon-model'; then printf '%s\n' --prune recon-model; fi
+}
+tree_outside_model() {
+  # shellcheck disable=SC2046
+  cargo tree --locked -p "$1" -e normal,build --prefix none --format '{p}' $(prune_model "$1") \
+    | awk '{print $1}' | sort -u
+}
+
 fail=0
 for crate in $pure; do
   exists "$crate" || continue
@@ -51,20 +65,38 @@ done
 
 for crate in $production; do
   exists "$crate" || continue
-  tree=$(tree_of "$crate")
+  tree=$(tree_outside_model "$crate")
   for name in $http_clients; do
     if grep -qx -- "$name" <<<"$tree"; then
       echo "error: $crate depends on the HTTP client $name; only recon-model may (D-024)" >&2
       fail=1
     fi
   done
-  # hyper-util is the server's HTTP stack (through axum); its client half stays off.
-  if cargo tree --locked -p "$crate" -e normal,build --prefix none --format '{p} {f}' \
-      | grep -E '^hyper-util ' | grep -Eq '(^|[ ,])client(-legacy)?([ ,]|$)'; then
+  # hyper-util is the server's HTTP stack (through axum); its client half may be
+  # enabled only inside recon-model's subtree — feature edges are used because a
+  # package's displayed features reflect the whole resolved graph.
+  # shellcheck disable=SC2046
+  if cargo tree --locked -p "$crate" -e normal,build,features --prefix none $(prune_model "$crate") \
+      | grep -Eq '^hyper-util feature "client(-legacy|-proxy)?"'; then
     echo "error: $crate enables hyper-util's HTTP client; only recon-model may (D-024)" >&2
     fail=1
   fi
 done
+
+# 4. Every decision_log INSERT lives in the decisions module: the only way to
+#    append a decision is through DecisionTx, which takes the chain-head lock
+#    first (S2-A). Test files insert rows deliberately to probe the triggers.
+decision_module="${ARCH_DECISION_MODULE:-crates/recon-db/src/decisions.rs}"
+while IFS= read -r hit; do
+  if [ "${hit%%:*}" != "$decision_module" ]; then
+    echo "error: a decision_log INSERT outside the decisions module: $hit" >&2
+    fail=1
+  fi
+done < <(grep -rnE 'INSERT INTO[[:space:]]+recon\.decision_log' crates/*/src/ 2>/dev/null)
+if [ ! -f "$decision_module" ]; then
+  echo "error: no decisions module at $decision_module" >&2
+  fail=1
+fi
 
 if (( fail )); then exit 1; fi
 echo "architecture ok"

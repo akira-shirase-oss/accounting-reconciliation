@@ -181,23 +181,6 @@ async fn ensure(
 
 /// `ensure` without the row lock: the period is created when missing, but the read
 /// takes no `FOR UPDATE` so a caller may hold the row across a long evaluation
-async fn lock_chain_head(
-    tx: &mut PgConnection,
-    firm: FirmId,
-    client: ClientId,
-) -> Result<(), PeriodError> {
-    // The chain trigger locks chain_heads first on every decision insert, so
-    // every path that will write decisions takes the same lock first — before
-    // the period row — to keep one lock order and no cycle (D-077). The table
-    // is not granted to the app role; the definer function carries the lock.
-    sqlx::query("SELECT recon.chain_heads_lock($1, $2)")
-        .bind(firm.as_uuid())
-        .bind(client.as_uuid())
-        .execute(&mut *tx)
-        .await?;
-    Ok(())
-}
-
 /// (N2 — `re_evaluate` locks only to write its decision).
 async fn ensure_unlocked(
     conn: &mut PgConnection,
@@ -294,7 +277,7 @@ pub async fn list(
     reason = "a decision row's own columns; bundling them hides the audit's shape"
 )]
 async fn decide(
-    conn: &mut PgConnection,
+    conn: &mut crate::decisions::DecisionTx<'_>,
     firm: FirmId,
     client: ClientId,
     period: Uuid,
@@ -338,18 +321,22 @@ pub async fn close(
     month: Date,
     user: UserId,
 ) -> Result<Period, PeriodError> {
-    let mut tx = pool.begin().await?;
-    if !account_exists(&mut tx, firm, client, account).await? {
-        return Err(PeriodError::NotFound);
-    }
-    // Serialize with an in-flight flip before touching the period row — the same
-    // order the flip takes (advisory lock, then the period), so neither can wait
-    // on the other forever and neither commits past the other (S1-1, D-076).
-    if !crate::imports::try_lock(&mut tx, account.as_uuid(), crate::imports::ACCOUNT_LOCK).await? {
+    // The account latch is tried before the chain lock: a flip holds it for its
+    // whole run, and a close must refuse busy rather than wait the file out
+    // (S1-1, D-076). The latch is advisory and never waited on anywhere, so
+    // taking it before the chain cannot re-invert the chain-before-period
+    // order every writer keeps.
+    let mut probe = pool.begin().await?;
+    if !crate::imports::try_lock(&mut probe, account.as_uuid(), crate::imports::ACCOUNT_LOCK)
+        .await?
+    {
         return Err(PeriodError::AccountBusy);
     }
-    lock_chain_head(&mut tx, firm, client).await?;
-    let p = ensure(&mut tx, firm, client, account, month).await?;
+    let mut tx = crate::decisions::DecisionTx::adopt(probe, firm, client).await?;
+    if !account_exists(tx.tx_mut(), firm, client, account).await? {
+        return Err(PeriodError::NotFound);
+    }
+    let p = ensure(tx.tx_mut(), firm, client, account, month).await?;
     let from = p.status.clone();
     if from == "closed" {
         return Err(PeriodError::Conflict("the period is already closed"));
@@ -386,7 +373,7 @@ pub async fn close(
     if unacknowledged > 0 {
         return Err(PeriodError::Unacknowledged(unacknowledged));
     }
-    let digest = period_digest(&mut tx, firm, client, account, month).await?;
+    let digest = period_digest(tx.tx_mut(), firm, client, account, month).await?;
     let head = sqlx::query(
         "SELECT seq, head_hash FROM recon.chain_heads
           WHERE firm_id = $1 AND client_id = $2",
@@ -469,12 +456,11 @@ pub async fn reopen(
     if reason.len() > MAX_REASON_BYTES {
         return Err(PeriodError::ReasonRequired);
     }
-    let mut tx = pool.begin().await?;
-    if !account_exists(&mut tx, firm, client, account).await? {
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
+    if !account_exists(tx.tx_mut(), firm, client, account).await? {
         return Err(PeriodError::NotFound);
     }
-    lock_chain_head(&mut tx, firm, client).await?;
-    let p = ensure(&mut tx, firm, client, account, month).await?;
+    let p = ensure(tx.tx_mut(), firm, client, account, month).await?;
     if p.status != "closed" {
         return Err(PeriodError::Conflict("the period is not closed"));
     }
@@ -536,15 +522,15 @@ pub async fn re_evaluate(
     // Phase 1 — short read transaction, no row lock: the month's rules and lines
     // are copied out so the evaluation runs against a snapshot.
     let (compiled, lines) = {
-        let mut tx = pool.begin().await?;
-        if !account_exists(&mut tx, firm, client, account).await? {
+        let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
+        if !account_exists(tx.tx_mut(), firm, client, account).await? {
             return Err(PeriodError::NotFound);
         }
-        let p = ensure_unlocked(&mut tx, firm, client, account, month).await?;
+        let p = ensure_unlocked(tx.tx_mut(), firm, client, account, month).await?;
         if p.status == "closed" {
             return Err(PeriodError::Closed);
         }
-        let rules = active_rules(&mut tx, firm, client, false).await?;
+        let rules = active_rules(tx.tx_mut(), firm, client, false).await?;
         let mut compiled = Vec::with_capacity(rules.len());
         for (rule_id, version, predicate, action) in &rules {
             compiled.push((
@@ -593,9 +579,8 @@ pub async fn re_evaluate(
     }))?;
     // Phase 3 — lock only to write the decision; a close may have landed while the
     // evaluation ran, so the status is checked again under the lock.
-    let mut tx = pool.begin().await?;
-    lock_chain_head(&mut tx, firm, client).await?;
-    let p = ensure(&mut tx, firm, client, account, month).await?;
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
+    let p = ensure(tx.tx_mut(), firm, client, account, month).await?;
     if p.status == "closed" {
         return Err(PeriodError::Closed);
     }

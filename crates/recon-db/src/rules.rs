@@ -136,7 +136,7 @@ fn action_from(kind: &str, arg: &str) -> RuleAction {
     }
 }
 
-fn evidence(v: &impl Serialize) -> Result<Vec<u8>, DbError> {
+pub(crate) fn evidence(v: &impl Serialize) -> Result<Vec<u8>, DbError> {
     serde_json::to_vec(v).map_err(|e| DbError::Inconsistent(format!("evidence: {e}")))
 }
 
@@ -145,7 +145,7 @@ fn evidence(v: &impl Serialize) -> Result<Vec<u8>, DbError> {
     reason = "a decision row's own columns; bundling them hides the audit's shape"
 )]
 async fn decide(
-    conn: &mut PgConnection,
+    conn: &mut crate::decisions::DecisionTx<'_>,
     firm: FirmId,
     client: ClientId,
     rule: Uuid,
@@ -190,7 +190,7 @@ pub async fn create(
     if name.is_empty() || name.len() > 200 {
         return Err(RuleError::Invalid("a rule name is 1-200 bytes"));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
     if !crate::imports::try_lock(&mut tx, client.as_uuid(), RULES_LOCK).await? {
         return Err(RuleError::Busy);
     }
@@ -292,7 +292,7 @@ pub async fn propose_version(
 ) -> Result<i32, RuleError> {
     let (predicate, action) = normalized(predicate, action);
     CompiledPredicate::compile(&predicate, &action).map_err(invalid)?;
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
     let row = sqlx::query(
         "SELECT status, (SELECT max(version) FROM recon.rule_versions v
           WHERE v.firm_id = r.firm_id AND v.rule_id = r.id) AS max_version
@@ -349,7 +349,7 @@ pub async fn approve(
     user: UserId,
     auto_apply: bool,
 ) -> Result<(), RuleError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
     let rule_row = sqlx::query(
         "SELECT status, active_version FROM recon.rules
           WHERE firm_id = $1 AND client_id = $2 AND id = $3 FOR UPDATE",
@@ -430,7 +430,7 @@ pub async fn retire(
     rule: Uuid,
     user: UserId,
 ) -> Result<(), RuleError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
     let updated = sqlx::query(
         "UPDATE recon.rules SET status = 'retired', row_version = row_version + 1
           WHERE firm_id = $1 AND client_id = $2 AND id = $3 AND status = 'active'",
@@ -564,7 +564,7 @@ pub(crate) async fn active_rules(
 /// with a rule decision naming the version that made it. Runs inside the flip's
 /// transaction so the lines and their decisions commit together.
 pub async fn apply_exclusions(
-    conn: &mut PgConnection,
+    conn: &mut crate::decisions::DecisionTx<'_>,
     firm: FirmId,
     client: ClientId,
     import: Uuid,
@@ -592,7 +592,7 @@ pub async fn apply_exclusions(
     )
     .bind(firm.as_uuid())
     .bind(import)
-    .fetch_all(&mut *conn)
+    .fetch_all(&mut **conn)
     .await?;
     // The work bound (N1): the same lines × rules × bytes budget re-evaluation
     // carries, checked before the search runs on a blocking worker — the flip's
@@ -646,7 +646,7 @@ pub async fn apply_exclusions(
 /// One bulk state move and one bulk decision insert (N1): the same
 /// commit-time state as per-line writes, two round trips, in line order.
 async fn write_exclusions(
-    conn: &mut PgConnection,
+    conn: &mut crate::decisions::DecisionTx<'_>,
     firm: FirmId,
     client: ClientId,
     matched: Vec<(Uuid, Uuid, i32, String)>,
@@ -658,40 +658,32 @@ async fn write_exclusions(
     )
     .bind(firm.as_uuid())
     .bind(&line_ids)
-    .execute(&mut *conn)
+    .execute(&mut **conn)
     .await?;
-    let mut ids = Vec::with_capacity(matched.len());
-    let mut subjects = Vec::with_capacity(matched.len());
     let mut refs = Vec::with_capacity(matched.len());
     let mut reasons = Vec::with_capacity(matched.len());
     let mut evidences = Vec::with_capacity(matched.len());
-    for (line_id, rule_id, version, reason) in &matched {
-        ids.push(Uuid::now_v7());
-        subjects.push(*line_id);
+    for (_, rule_id, version, reason) in &matched {
         refs.push(format!("rule:{rule_id}@v{version}"));
         reasons.push(reason.clone());
         evidences.push(evidence(&serde_json::json!({
             "rule": rule_id, "version": version,
         }))?);
     }
-    sqlx::query(
-        "INSERT INTO recon.decision_log
-             (firm_id, client_id, id, subject_kind, subject_id, from_state, to_state,
-              actor_kind, actor_ref, reason_code, evidence, engine_version)
-         SELECT $1, $2, d.id, 'line', d.subject_id, 'unreviewed', 'excluded',
-                'rule', d.actor_ref, d.reason_code, d.evidence, $3
-           FROM unnest($4::uuid[], $5::uuid[], $6::text[], $7::text[], $8::bytea[])
-                AS d(id, subject_id, actor_ref, reason_code, evidence)",
-    )
-    .bind(firm.as_uuid())
-    .bind(client.as_uuid())
-    .bind(decisions::engine_version())
-    .bind(&ids)
-    .bind(&subjects)
-    .bind(&refs)
-    .bind(&reasons)
-    .bind(&evidences)
-    .execute(&mut *conn)
-    .await?;
+    let rows: Vec<crate::decisions::DecisionRow<'_>> = matched
+        .iter()
+        .enumerate()
+        .map(|(i, (line_id, _, _, _))| crate::decisions::DecisionRow {
+            subject_kind: SubjectKind::Line,
+            subject_id: *line_id,
+            from_state: Some("unreviewed"),
+            to_state: "excluded",
+            actor_kind: ActorKind::Rule,
+            actor_ref: refs[i].as_str(),
+            reason_code: reasons[i].as_str(),
+            evidence: evidences[i].as_slice(),
+        })
+        .collect();
+    crate::decisions::insert_many(conn, firm, client, None, &rows).await?;
     Ok(u32::try_from(matched.len()).unwrap_or(u32::MAX))
 }

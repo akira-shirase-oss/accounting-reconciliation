@@ -18,4 +18,6 @@ expect_failure "a banned dependency" ARCH_BANNED=sha2
 expect_failure "a banned source pattern" "ARCH_SRC_PATTERNS=Sha256::new"
 # recon-domain depends on serde: treating it as an HTTP client must trip rule 3.
 expect_failure "an HTTP client in a production crate" ARCH_HTTP_CLIENTS=serde
+# decision_log inserts outside crates/recon-db/src/decisions.rs must trip rule 4.
+expect_failure "a decision insert outside the decisions module" ARCH_DECISION_MODULE=/dev/null
 echo "architecture self-test ok"

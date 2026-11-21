@@ -24,7 +24,9 @@ use uuid::Uuid;
 
 /// Appends `n` decisions with varied fields to `client`'s chain.
 async fn decide(db: &TestDb, firm: FirmId, client: ClientId, n: usize) {
-    let mut tx = db.pool.begin().await.unwrap();
+    let mut tx = recon_db::decisions::DecisionTx::begin(&db.pool, firm, client)
+        .await
+        .unwrap();
     for i in 0..n {
         let evidence = if i % 3 == 0 {
             Vec::new()
@@ -281,7 +283,13 @@ async fn a_search_path_hijack_cannot_reach_the_chain() {
         "the control hijack must work, or this test proves nothing"
     );
     // The chain trigger pins its search_path, so the same session still hashes correctly.
-    let mut tx = conn.begin().await.unwrap();
+    let mut tx = recon_db::decisions::DecisionTx::adopt(
+        conn.begin().await.unwrap(),
+        account.firm,
+        account.client,
+    )
+    .await
+    .unwrap();
     decisions::insert(
         &mut tx,
         account.firm,
@@ -751,7 +759,9 @@ async fn concurrent_decisions_keep_every_chain_whole() {
         );
         writers.spawn(async move {
             for _ in 0..10 {
-                let mut tx = pool.begin().await.unwrap();
+                let mut tx = recon_db::decisions::DecisionTx::begin(&pool, firm, client)
+                    .await
+                    .unwrap();
                 decisions::insert(
                     &mut tx,
                     firm,
@@ -807,7 +817,9 @@ async fn verifying_a_live_chain_never_raises_a_false_alarm() {
             (db.pool.clone(), stop.clone(), account.firm, account.client);
         tokio::spawn(async move {
             while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                let mut tx = pool.begin().await.unwrap();
+                let mut tx = recon_db::decisions::DecisionTx::begin(&pool, firm, client)
+                    .await
+                    .unwrap();
                 decisions::insert(
                     &mut tx,
                     firm,
@@ -1001,7 +1013,9 @@ async fn replay_flags_a_decision_about_an_import_that_is_not_its_clients() {
     let a = tenant(&db.pool).await;
     let b = tenant(&db.pool).await;
     let foreign = import(&db.pool, &a, &rows(0, 2)).await.unwrap().complete();
-    let mut tx = db.pool.begin().await.unwrap();
+    let mut tx = recon_db::decisions::DecisionTx::begin(&db.pool, b.firm, b.client)
+        .await
+        .unwrap();
     decisions::insert(
         &mut tx,
         b.firm,

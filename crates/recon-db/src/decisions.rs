@@ -51,10 +51,15 @@ pub struct NewDecision<'a> {
 /// Appends a decision inside the caller's transaction; returns its sequence number and
 /// hash. The chain lock is held until that transaction ends.
 pub async fn insert(
-    conn: &mut PgConnection,
+    conn: &mut DecisionTx<'_>,
     firm: FirmId,
     decision: &NewDecision<'_>,
 ) -> Result<(i64, [u8; 32]), DbError> {
+    if !conn.locks(firm, decision.client) {
+        return Err(DbError::Inconsistent(
+            "a decision for a client whose chain head is not locked".into(),
+        ));
+    }
     let row = sqlx::query(
         "INSERT INTO recon.decision_log
              (firm_id, client_id, id, subject_kind, subject_id, from_state, to_state,
@@ -74,9 +79,85 @@ pub async fn insert(
     .bind(decision.reason_code)
     .bind(decision.evidence)
     .bind(engine_version())
-    .fetch_one(&mut *conn)
+    .fetch_one(&mut **conn)
     .await?;
     Ok((row.try_get("seq")?, hash32(&row, "record_hash")?))
+}
+
+/// One decision row for a bulk insert: [`NewDecision`] minus `client`, which is
+/// uniform per call (a bulk insert never mixes chains).
+#[derive(Debug, Clone, Copy)]
+pub struct DecisionRow<'a> {
+    /// What it is about.
+    pub subject_kind: SubjectKind,
+    /// The subject's id.
+    pub subject_id: Uuid,
+    /// The state before (none for a creation).
+    pub from_state: Option<&'a str>,
+    /// The state after.
+    pub to_state: &'a str,
+    /// Who.
+    pub actor_kind: ActorKind,
+    /// Who exactly.
+    pub actor_ref: &'a str,
+    /// Why.
+    pub reason_code: &'a str,
+    /// Evidence bytes (canonical JSON).
+    pub evidence: &'a [u8],
+}
+
+/// Appends many decisions for one client in one statement — the high-volume
+/// path of import flips, exclusion sweeps, revision accepts and match jobs.
+/// `job` links the rows to the match job that caused them, when one did.
+/// The chain-head lock assertion is the same as [`insert`]'s.
+pub async fn insert_many(
+    conn: &mut DecisionTx<'_>,
+    firm: FirmId,
+    client: ClientId,
+    job: Option<Uuid>,
+    rows: &[DecisionRow<'_>],
+) -> Result<(), DbError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    if !conn.locks(firm, client) {
+        return Err(DbError::Inconsistent(
+            "a decision for a client whose chain head is not locked".into(),
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO recon.decision_log
+             (firm_id, client_id, id, subject_kind, subject_id, from_state, to_state,
+              actor_kind, actor_ref, reason_code, evidence, engine_version, job_id)
+         SELECT $1, $2, u.id, u.sk, u.sid, u.fs, u.ts, u.ak, u.ar, u.rc, u.ev, $3, $4
+           FROM ROWS FROM (
+                pg_catalog.unnest($5::uuid[]), pg_catalog.unnest($6::text[]),
+                pg_catalog.unnest($7::uuid[]), pg_catalog.unnest($8::text[]),
+                pg_catalog.unnest($9::text[]), pg_catalog.unnest($10::text[]),
+                pg_catalog.unnest($11::text[]), pg_catalog.unnest($12::text[]),
+                pg_catalog.unnest($13::bytea[]))
+                AS u(id, sk, sid, fs, ts, ak, ar, rc, ev)",
+    )
+    .bind(firm.as_uuid())
+    .bind(client.as_uuid())
+    .bind(engine_version())
+    .bind(job)
+    .bind(rows.iter().map(|_| Uuid::now_v7()).collect::<Vec<_>>())
+    .bind(
+        rows.iter()
+            .map(|d| d.subject_kind.code())
+            .collect::<Vec<_>>(),
+    )
+    .bind(rows.iter().map(|d| d.subject_id).collect::<Vec<_>>())
+    .bind(rows.iter().map(|d| d.from_state).collect::<Vec<_>>())
+    .bind(rows.iter().map(|d| d.to_state).collect::<Vec<_>>())
+    .bind(rows.iter().map(|d| d.actor_kind.code()).collect::<Vec<_>>())
+    .bind(rows.iter().map(|d| d.actor_ref).collect::<Vec<_>>())
+    .bind(rows.iter().map(|d| d.reason_code).collect::<Vec<_>>())
+    .bind(rows.iter().map(|d| d.evidence).collect::<Vec<_>>())
+    .execute(&mut **conn)
+    .await?;
+    Ok(())
 }
 
 fn hash32(row: &PgRow, column: &str) -> Result<[u8; 32], DbError> {
@@ -276,4 +357,118 @@ pub async fn clients(pool: &PgPool, firm: FirmId) -> Result<Vec<ClientId>, DbErr
             .fetch_all(pool)
             .await?;
     Ok(ids.into_iter().map(ClientId::from_uuid).collect())
+}
+
+/// Locks the client's chain head inside `conn` — the same row the decision-log
+/// chain trigger locks on every insert. Every transaction that will write a
+/// decision must hold it *before* its first period-locked write (a line, match
+/// or exception row's `FOR KEY SHARE` on the period), so a waiting close or
+/// re-evaluation can never form a cycle: the writer waits on the chain it would
+/// need anyway, holding nothing (S2-A). The table is not granted to the app
+/// role; 0014's definer function carries the lock.
+pub(crate) async fn chain_heads_lock(
+    conn: &mut PgConnection,
+    firm: FirmId,
+    client: ClientId,
+) -> Result<(), DbError> {
+    sqlx::query("SELECT recon.chain_heads_lock($1, $2)")
+        .bind(firm.as_uuid())
+        .bind(client.as_uuid())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// A transaction that will write at least one decision. `begin` is the only way
+/// to obtain it, and it locks the chain head before anything else — one lock
+/// order for every decision writer (S2-A). `Deref` exposes the connection so
+/// call sites keep their `&mut *tx` shape.
+pub struct DecisionTx<'a> {
+    tx: sqlx::Transaction<'a, sqlx::Postgres>,
+    /// Every (firm, client) whose chain head this transaction has locked —
+    /// [`insert`] refuses a decision for any other pair, so a writer that
+    /// skipped the lock fails loudly instead of silently breaking the order.
+    locked: std::collections::HashSet<(uuid::Uuid, uuid::Uuid)>,
+}
+
+impl<'a> DecisionTx<'a> {
+    /// Begins the transaction and takes the chain-head lock first.
+    pub async fn begin(pool: &PgPool, firm: FirmId, client: ClientId) -> Result<Self, DbError> {
+        let mut tx = pool.begin().await?;
+        chain_heads_lock(&mut tx, firm, client).await?;
+        Ok(Self::new(tx, firm, client))
+    }
+
+    /// A transaction with no chain locks yet; [`Self::lock_more`] adds each
+    /// (firm, client) before its first write. For writers whose set is not one
+    /// pair (the sweeper): [`insert`] still refuses an unlocked client.
+    pub async fn begin_multi(pool: &PgPool) -> Result<Self, DbError> {
+        let tx = pool.begin().await?;
+        Ok(Self {
+            tx,
+            locked: std::collections::HashSet::new(),
+        })
+    }
+
+    /// Locks another client's chain head inside this transaction (callers
+    /// touching more than one client lock them in a deterministic order).
+    pub async fn lock_more(&mut self, firm: FirmId, client: ClientId) -> Result<(), DbError> {
+        chain_heads_lock(&mut self.tx, firm, client).await?;
+        self.locked.insert((firm.as_uuid(), client.as_uuid()));
+        Ok(())
+    }
+
+    fn new(tx: sqlx::Transaction<'a, sqlx::Postgres>, firm: FirmId, client: ClientId) -> Self {
+        let mut locked = std::collections::HashSet::new();
+        locked.insert((firm.as_uuid(), client.as_uuid()));
+        Self { tx, locked }
+    }
+
+    /// Whether `(firm, client)`'s chain is locked here.
+    pub fn locks(&self, firm: FirmId, client: ClientId) -> bool {
+        self.locked.contains(&(firm.as_uuid(), client.as_uuid()))
+    }
+
+    /// Adopts an already-begun transaction whose first period-locked write has
+    /// not happened yet, taking the chain-head lock now. For sites that must
+    /// learn `firm`/`client` inside the transaction (an import row's lock is
+    /// not a period lock, so taking it first is still one order).
+    pub async fn adopt(
+        mut tx: sqlx::Transaction<'a, sqlx::Postgres>,
+        firm: FirmId,
+        client: ClientId,
+    ) -> Result<Self, DbError> {
+        chain_heads_lock(&mut tx, firm, client).await?;
+        Ok(Self::new(tx, firm, client))
+    }
+
+    /// The inner transaction for helpers that take `&mut Transaction`.
+    pub fn tx_mut(&mut self) -> &mut sqlx::Transaction<'a, sqlx::Postgres> {
+        &mut self.tx
+    }
+
+    /// Commits.
+    pub async fn commit(self) -> Result<(), DbError> {
+        self.tx.commit().await?;
+        Ok(())
+    }
+
+    /// Rolls back explicitly (dropping does the same).
+    pub async fn rollback(self) -> Result<(), DbError> {
+        self.tx.rollback().await?;
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for DecisionTx<'_> {
+    type Target = PgConnection;
+    fn deref(&self) -> &Self::Target {
+        &self.tx
+    }
+}
+
+impl std::ops::DerefMut for DecisionTx<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.tx
+    }
 }

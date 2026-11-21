@@ -26,7 +26,7 @@ use recon_domain::matching::{
     BalancedMatch, DocumentAllocation, LineAllocation, ScoreBreakdown, Tier,
 };
 use recon_domain::rule::{RuleAction, RulePredicate, TextMatch, TextOp};
-use recon_domain::{ClientId, Currency, DocumentId, FirmId, LineId, Money, UserId};
+use recon_domain::{ClientId, Currency, DocumentId, FirmId, ImportId, LineId, Money, UserId};
 use serde_json::Value;
 use sqlx::PgPool;
 use time::Date;
@@ -46,7 +46,9 @@ fn march() -> Date {
 
 /// A bare `proposed` match — RCM02 requires its decision in the same transaction.
 async fn insert_match(pool: &PgPool, firm: FirmId, client: ClientId) -> Uuid {
-    let mut tx = pool.begin().await.unwrap();
+    let mut tx = recon_db::decisions::DecisionTx::begin(pool, firm, client)
+        .await
+        .unwrap();
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO recon.matches (firm_id, client_id, tier, status, currency)
          VALUES ($1, $2, 't1', 'proposed', 'USD') RETURNING id",
@@ -1200,9 +1202,14 @@ async fn a_close_waits_on_an_in_flight_acknowledgement() {
     .await
     .unwrap();
 
-    // Connection A: the acknowledgement's own write, uncommitted — the trigger's
-    // FOR KEY SHARE on the line's period is what the close must wait on.
-    let mut a = db.pool.begin().await.unwrap();
+    // Connection A: the acknowledgement's whole write shape, uncommitted — the
+    // exception stamp AND its decision (the earlier form of this test only
+    // stamped the row, proving a period-latch wait but not that an in-flight
+    // decision writer blocks the close). The chain-first order means the close
+    // now waits on A's chain-head lock before it can even see the period row.
+    let mut a = recon_db::decisions::DecisionTx::begin(&db.pool, account.firm, account.client)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE recon.line_exceptions
             SET acknowledged_by = $3, acknowledged_at = now()
@@ -1212,6 +1219,23 @@ async fn a_close_waits_on_an_in_flight_acknowledgement() {
     .bind(line.as_uuid())
     .bind(user.as_uuid())
     .execute(&mut *a)
+    .await
+    .unwrap();
+    recon_db::decisions::insert(
+        &mut a,
+        account.firm,
+        &recon_db::decisions::NewDecision {
+            client: account.client,
+            subject_kind: SubjectKind::Line,
+            subject_id: line.as_uuid(),
+            from_state: Some("exception"),
+            to_state: "exception",
+            actor_kind: ActorKind::Person,
+            actor_ref: "test",
+            reason_code: "exception_acknowledged",
+            evidence: b"{}",
+        },
+    )
     .await
     .unwrap();
 
@@ -1543,7 +1567,9 @@ async fn the_closed_period_guards_refuse_writes() {
     // The writes must stay domain-valid to reach the period guard (an allocation
     // needs an unreviewed line), so the month is marked closed directly — a real
     // close would refuse on the still-unreviewed line.
-    let mut tx = db.pool.begin().await.unwrap();
+    let mut tx = recon_db::decisions::DecisionTx::begin(&db.pool, account.firm, account.client)
+        .await
+        .unwrap();
     sqlx::query(
         "UPDATE recon.periods
             SET status = 'closed', closed_by = $5, closed_at = now(),
@@ -1590,7 +1616,9 @@ async fn the_closed_period_guards_refuse_writes() {
 
     // decision_log insert: a line-subject decision is a write on the period too.
     {
-        let mut tx = db.pool.begin().await.unwrap();
+        let mut tx = recon_db::decisions::DecisionTx::begin(&db.pool, account.firm, account.client)
+            .await
+            .unwrap();
         let err = recon_db::decisions::insert(
             &mut tx,
             account.firm,
@@ -1617,7 +1645,9 @@ async fn the_closed_period_guards_refuse_writes() {
             .execute(&admin)
             .await
             .unwrap();
-        let mut tx = db.pool.begin().await.unwrap();
+        let mut tx = recon_db::decisions::DecisionTx::begin(&db.pool, account.firm, account.client)
+            .await
+            .unwrap();
         recon_db::decisions::insert(
             &mut tx,
             account.firm,
@@ -1655,7 +1685,9 @@ async fn the_closed_period_guards_refuse_writes() {
     // matches update: a status change resolves through its allocations — and
     // takes its own decision (RCM01/RCM02) to stay domain-valid.
     {
-        let mut tx = admin.begin().await.unwrap();
+        let mut tx = recon_db::decisions::DecisionTx::begin(&admin, account.firm, account.client)
+            .await
+            .unwrap();
         let err = reject_match(&mut tx, account.firm, account.client, match_id)
             .await
             .unwrap_err();
@@ -1668,7 +1700,9 @@ async fn the_closed_period_guards_refuse_writes() {
             .execute(&admin)
             .await
             .unwrap();
-        let mut tx = admin.begin().await.unwrap();
+        let mut tx = recon_db::decisions::DecisionTx::begin(&admin, account.firm, account.client)
+            .await
+            .unwrap();
         reject_match(&mut tx, account.firm, account.client, match_id)
             .await
             .unwrap();
@@ -1767,7 +1801,7 @@ async fn the_closed_period_guards_refuse_writes() {
 
 /// A domain-valid status change on a match — the update plus its decision.
 async fn reject_match(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    tx: &mut recon_db::decisions::DecisionTx<'_>,
     firm: FirmId,
     client: ClientId,
     id: Uuid,
@@ -1824,7 +1858,6 @@ async fn the_chain_lock_orders_before_the_period_so_no_deadlock() {
         .execute(&mut *w)
         .await
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
     let eval = tokio::spawn({
         let pool = db.pool.clone();
         async move {
@@ -1839,10 +1872,13 @@ async fn the_chain_lock_orders_before_the_period_so_no_deadlock() {
             .await
         }
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    // Now reach for the period the way a writer does. With the old order the
-    // re_evaluate holds the period FOR UPDATE and waits on chain_heads while
-    // this waits on the period — the deadlock detector kills one of them.
+    // No sleeps: re_evaluate must appear in pg_locks waiting on the chain row,
+    // holding nothing else — the proof it took the chain lock before its first
+    // period lock. (The old form slept 50/300 ms and proved neither order.)
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    // Now reach for the period the way a writer does, while re_evaluate is
+    // parked on the chain. With the old order it would hold the period FOR
+    // UPDATE and wait on chain_heads — the deadlock detector kills one of them.
     let reached = sqlx::query("SELECT recon.periods_lock_lines($1, $2::uuid[])")
         .bind(account.firm.as_uuid())
         .bind(vec![line])
@@ -1963,4 +1999,753 @@ async fn n6_measure_the_exclusion_trigger_cost() {
         "N6 measurement: rows=1120 flip_with_auto_exclude={with_rule:?} \
          flip_no_rule={without_rule:?} periods_lock_lines_1120_ids={lock_scan:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// S2-A — the chain-head lock precedes every period-family lock, per writer.
+// Each test holds (firm, client)'s chain head, runs the REAL writer, and
+// observes it in pg_locks: a waiter on `chain_heads` holding no row lock on
+// any other relation — the shape that cannot deadlock with a waiting close,
+// which queues behind it on the same lock. No sleeps anywhere: the lock
+// itself is the signal.
+// ---------------------------------------------------------------------------
+
+/// Holds (firm, client)'s chain head until the caller commits.
+async fn chain_held(
+    pool: &PgPool,
+    firm: FirmId,
+    client: ClientId,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT recon.chain_heads_lock($1, $2)")
+        .bind(firm.as_uuid())
+        .bind(client.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
+}
+
+/// Polls `pg_locks` until a backend is parked inside `chain_heads_lock`, then
+/// asserts every such waiter holds no row lock on any other relation — its
+/// first lock was the chain's. A `FOR UPDATE` wait shows in `pg_locks` as the
+/// waiter's granted `tuple` pin on `chain_heads` plus an ungranted
+/// `transactionid` share on the holder's xid (there is no ungranted tuple row:
+/// that is the speculative-lock machinery, verified against `pg_locks` directly).
+async fn assert_waiters_hold_only_the_chain(pool: &PgPool) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let waiters: Vec<i32> = sqlx::query_scalar(
+            "SELECT l.pid FROM pg_locks l
+                JOIN pg_class c ON l.relation = c.oid
+                JOIN pg_namespace n ON c.relnamespace = n.oid
+              WHERE n.nspname = 'recon' AND c.relname = 'chain_heads'
+                AND l.locktype = 'tuple' AND l.granted
+                AND EXISTS (
+                    SELECT 1 FROM pg_locks w
+                     WHERE w.pid = l.pid AND w.locktype = 'transactionid'
+                       AND NOT w.granted
+                )",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        if !waiters.is_empty() {
+            for pid in &waiters {
+                let held: Vec<String> = sqlx::query_scalar(
+                    "SELECT c.relname FROM pg_locks l
+                        JOIN pg_class c ON l.relation = c.oid
+                        JOIN pg_namespace n ON c.relnamespace = n.oid
+                      WHERE l.pid = $1 AND l.locktype = 'tuple' AND l.granted
+                        AND NOT (n.nspname = 'recon' AND c.relname = 'chain_heads')",
+                )
+                .bind(*pid)
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                assert!(
+                    held.is_empty(),
+                    "pid {pid} waits on chain_heads while holding row locks on \
+                     {held:?} — it took a period-family lock before the chain"
+                );
+            }
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no writer ever waited on chain_heads — it is not locking the chain first"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Asserts a subject row is NOT locked: `FOR UPDATE NOWAIT` must succeed. A
+/// writer parked on the chain that had first grabbed this row would force the
+/// probe to answer `55P03` — row locks are invisible in `pg_locks` for their
+/// holder (they live in the tuple's `xmax`), so the lock itself is probed.
+async fn probe_row_unlocked(pool: &PgPool, rel: &str, firm: Uuid, id: Uuid) {
+    let mut tx = pool.begin().await.unwrap();
+    let probed = sqlx::query(sqlx::AssertSqlSafe(format!(
+        // `rel` is a literal inside this file — the subjects the writers lock.
+        "SELECT 1 FROM recon.{rel} WHERE firm_id = $1 AND id = $2 FOR UPDATE NOWAIT"
+    )))
+    .bind(firm)
+    .bind(id)
+    .fetch_optional(&mut *tx)
+    .await;
+    match probed {
+        Ok(_) => {}
+        Err(e) => {
+            let locked = e
+                .as_database_error()
+                .and_then(|d| d.code().map(std::borrow::Cow::into_owned))
+                .is_some_and(|code| code == "55P03");
+            assert!(
+                !locked,
+                "the writer holds the {rel} row's lock while parked on                  chain_heads — it took a period-family lock before the chain"
+            );
+            panic!("the NOWAIT probe failed another way: {e:?}");
+        }
+    }
+    tx.rollback().await.unwrap();
+}
+
+/// A close that will queue behind the held chain — the half of the deadlock
+/// pair the writer must not itself be able to be deadlocked by.
+fn waiting_close(
+    pool: &PgPool,
+    account: &Account,
+    user: UserId,
+) -> tokio::task::JoinHandle<Result<periods::Period, periods::PeriodError>> {
+    let (pool, firm, client, account_id, month) = (
+        pool.clone(),
+        account.firm,
+        account.client,
+        account.id,
+        march(),
+    );
+    tokio::spawn(async move { periods::close(&pool, firm, client, account_id, month, user).await })
+}
+
+/// A `re_evaluate` queued on the same chain — for writers that contend for the
+/// account latch themselves (a close would answer them `AccountBusy`, which is
+/// the latch working, not the lock order under test).
+fn waiting_eval(
+    pool: &PgPool,
+    account: &Account,
+    user: UserId,
+) -> tokio::task::JoinHandle<Result<periods::ReEvaluation, periods::PeriodError>> {
+    let (pool, firm, client, account_id, month) = (
+        pool.clone(),
+        account.firm,
+        account.client,
+        account.id,
+        march(),
+    );
+    tokio::spawn(
+        async move { periods::re_evaluate(&pool, firm, client, account_id, month, user).await },
+    )
+}
+
+/// The fixture every line/exception writer needs: one imported, unreviewed line.
+async fn unreviewed_line(db: &TestDb, account: &Account) -> LineId {
+    import(&db.pool, account, &dated_rows(2026, 3, &[1], "FEE"))
+        .await
+        .unwrap()
+        .complete();
+    LineId::from_uuid(lines_in(&db.pool, account, "unreviewed").await[0])
+}
+
+/// One line parked as a typed exception (the acknowledge/close fixture).
+async fn exception_line(db: &TestDb, account: &Account) -> LineId {
+    let line = unreviewed_line(db, account).await;
+    let job = start_job(db, account).await;
+    matching::commit_chunk(
+        &db.pool,
+        &job,
+        &[DecidedLine {
+            seq: 1,
+            line,
+            outcome: Decided::Exception {
+                kind: ExceptionKind::NoCandidate,
+                candidates: vec![],
+            },
+        }],
+        LEASE,
+        TX_TIMEOUT,
+    )
+    .await
+    .unwrap();
+    line
+}
+
+/// The client's period row for March, when one exists.
+async fn period_id(pool: &PgPool, account: &Account) -> Option<Uuid> {
+    sqlx::query_scalar(
+        "SELECT id FROM recon.periods
+          WHERE firm_id = $1 AND client_id = $2 AND account_id = $3 AND month = $4",
+    )
+    .bind(account.firm.as_uuid())
+    .bind(account.client.as_uuid())
+    .bind(account.id.as_uuid())
+    .bind(march())
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+/// A held revision: the second file is the bank's re-export — a changed amount,
+/// a dropped row and a new one (the shape revisions.rs proves against).
+async fn held_revision(db: &TestDb, account: &Account) -> ImportId {
+    import(&db.pool, account, &month_rows(0, 20))
+        .await
+        .unwrap()
+        .complete();
+    let mut lines: Vec<String> = month_rows(0, 20).lines().map(str::to_owned).collect();
+    lines[4] = lines[4].replace("-5.04", "-5.40");
+    lines.insert(
+        10,
+        "2026-03-10,,-99.99,USD,LATE POSTING,REF-NEW,Acme Ltd,".to_owned(),
+    );
+    lines.remove(7);
+    let mut body = String::new();
+    for r in lines {
+        writeln!(body, "{r}").unwrap();
+    }
+    let held = import(&db.pool, account, &body).await.unwrap().revision();
+    ImportId::from_uuid(held.id)
+}
+
+#[tokio::test]
+async fn the_flip_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let bytes = format!("{}{}", common::HEADER, month_rows(0, 3));
+    let (staging, summary) = common::staged(&db.pool, &account, bytes.as_bytes())
+        .await
+        .unwrap();
+    let import_id = staging.id.as_uuid();
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let pool = db.pool.clone();
+        async move {
+            imports::flip(
+                &pool,
+                staging,
+                &summary,
+                common::OPERATOR,
+                &imports::NoHook,
+                common::FLIP_TIMEOUT,
+            )
+            .await
+        }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(&db.pool, "imports", account.firm.as_uuid(), import_id).await;
+    let eval = waiting_eval(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = eval.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_refuse_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let bytes = format!("{}{}", common::HEADER, month_rows(0, 3));
+    let (staging, summary) = common::staged(&db.pool, &account, bytes.as_bytes())
+        .await
+        .unwrap();
+    let import_id = staging.id.as_uuid();
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let pool = db.pool.clone();
+        async move {
+            let refusal = imports::Refusal {
+                code: "rows_refused",
+                rows_read: Some(summary.rows_read),
+                rows_refused: summary.rows_refused,
+                refusals: &summary.refusals,
+                file_hash: Some(summary.file_hash),
+                file_bytes: summary.file_bytes,
+                question: None,
+            };
+            imports::refuse(&pool, staging, &refusal, common::OPERATOR).await
+        }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(&db.pool, "imports", account.firm.as_uuid(), import_id).await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_discard_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let staging = imports::begin(&db.pool, &account, LEASE).await.unwrap();
+    let import_id = staging.id.as_uuid();
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let pool = db.pool.clone();
+        async move { imports::discard(&pool, staging, common::OPERATOR).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(&db.pool, "imports", account.firm.as_uuid(), import_id).await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    assert!(writer.await.unwrap().unwrap());
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_sweep_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let staging = imports::begin(&db.pool, &account, LEASE).await.unwrap();
+    sqlx::query(
+        "UPDATE recon.imports SET lease_until = pg_catalog.clock_timestamp() - interval '1 second'
+          WHERE firm_id = $1 AND id = $2",
+    )
+    .bind(account.firm.as_uuid())
+    .bind(staging.id.as_uuid())
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let import_id = staging.id.as_uuid();
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let pool = db.pool.clone();
+        async move { imports::sweep(&pool, 100, 100_000).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(&db.pool, "imports", account.firm.as_uuid(), import_id).await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    let report = writer.await.unwrap().unwrap();
+    assert_eq!(report.discarded, 1);
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_accept_revision_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let id = held_revision(&db, &account).await;
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm) = (db.pool.clone(), account.firm);
+        async move {
+            imports::accept_revision(&pool, firm, id, common::OPERATOR, common::FLIP_TIMEOUT).await
+        }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(&db.pool, "imports", account.firm.as_uuid(), id.as_uuid()).await;
+    let eval = waiting_eval(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = eval.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_reject_revision_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let id = held_revision(&db, &account).await;
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm) = (db.pool.clone(), account.firm);
+        async move { imports::reject_revision(&pool, firm, id, common::OPERATOR).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(&db.pool, "imports", account.firm.as_uuid(), id.as_uuid()).await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_commit_chunk_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let line = unreviewed_line(&db, &account).await;
+    let job = start_job(&db, &account).await;
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let pool = db.pool.clone();
+        async move {
+            matching::commit_chunk(
+                &pool,
+                &job,
+                &[DecidedLine {
+                    seq: 1,
+                    line,
+                    outcome: Decided::Exception {
+                        kind: ExceptionKind::NoCandidate,
+                        candidates: vec![],
+                    },
+                }],
+                LEASE,
+                TX_TIMEOUT,
+            )
+            .await
+        }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(
+        &db.pool,
+        "statement_lines",
+        account.firm.as_uuid(),
+        line.as_uuid(),
+    )
+    .await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_acknowledge_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let line = exception_line(&db, &account).await;
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move { review::acknowledge(&pool, firm, client, line, user.as_uuid()).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(
+        &db.pool,
+        "statement_lines",
+        account.firm.as_uuid(),
+        line.as_uuid(),
+    )
+    .await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_exclude_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let line = unreviewed_line(&db, &account).await;
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move {
+            review::exclude(
+                &pool,
+                firm,
+                client,
+                line,
+                user.as_uuid(),
+                1,
+                ExcludeReason::NonBusiness,
+                None,
+            )
+            .await
+        }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(
+        &db.pool,
+        "statement_lines",
+        account.firm.as_uuid(),
+        line.as_uuid(),
+    )
+    .await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_approve_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    import(&db.pool, &account, &month_rows(0, 2))
+        .await
+        .unwrap()
+        .complete();
+    let id = insert_match(&db.pool, account.firm, account.client).await;
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move { review::approve(&pool, firm, client, id, user.as_uuid(), 1, false).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(&db.pool, "matches", account.firm.as_uuid(), id).await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_reject_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    import(&db.pool, &account, &month_rows(0, 2))
+        .await
+        .unwrap()
+        .complete();
+    let id = insert_match(&db.pool, account.firm, account.client).await;
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move { review::reject(&pool, firm, client, id, user.as_uuid(), 1).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(&db.pool, "matches", account.firm.as_uuid(), id).await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_manual_match_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let line = unreviewed_line(&db, &account).await;
+    import_documents(
+        &db.pool,
+        &account,
+        "purchase_bill,INV-1,2026-03-01,2026-03-31,-1.00,USD,Acme Ltd,\n",
+    )
+    .await
+    .unwrap()
+    .complete();
+    let doc: Uuid = sqlx::query_scalar(
+        "SELECT id FROM recon.documents WHERE firm_id = $1 AND client_id = $2 LIMIT 1",
+    )
+    .bind(account.firm.as_uuid())
+    .bind(account.client.as_uuid())
+    .fetch_one(&db.pool)
+    .await
+    .unwrap();
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move { review::manual_match(&pool, firm, client, line, user.as_uuid(), &[doc], &[]).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(
+        &db.pool,
+        "statement_lines",
+        account.firm.as_uuid(),
+        line.as_uuid(),
+    )
+    .await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    // The match's own amounts are the engine's business; the lock order is the
+    // claim here — a completed call (Ok or domain-refusal) means no deadlock.
+    let _ = writer.await.unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_rule_create_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let (predicate, action) = fee_rule();
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move { rules::create(&pool, firm, client, user, "locked", &predicate, &action).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_rule_approve_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let (predicate, action) = fee_rule();
+    let rule = rules::create(
+        &db.pool,
+        account.firm,
+        account.client,
+        user,
+        "to approve",
+        &predicate,
+        &action,
+    )
+    .await
+    .unwrap();
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move { rules::approve(&pool, firm, client, rule.id, 1, user, true).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(&db.pool, "rules", account.firm.as_uuid(), rule.id).await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_rule_retire_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let (predicate, action) = fee_rule();
+    let rule = rules::create(
+        &db.pool,
+        account.firm,
+        account.client,
+        user,
+        "to retire",
+        &predicate,
+        &action,
+    )
+    .await
+    .unwrap();
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move { rules::retire(&pool, firm, client, rule.id, user).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(&db.pool, "rules", account.firm.as_uuid(), rule.id).await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_close_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let line = exception_line(&db, &account).await;
+    review::acknowledge(&db.pool, account.firm, account.client, line, user.as_uuid())
+        .await
+        .unwrap();
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move { periods::close(&pool, firm, client, account.id, march(), user).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    if let Some(pid) = period_id(&db.pool, &account).await {
+        probe_row_unlocked(&db.pool, "periods", account.firm.as_uuid(), pid).await;
+    }
+    // And a re_evaluate queues behind it on the same lock — no deadlock either way.
+    let eval = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move { periods::re_evaluate(&pool, firm, client, account.id, march(), user).await }
+    });
+    held.commit().await.unwrap();
+    let period = writer.await.unwrap().unwrap();
+    assert_eq!(period.status, "closed");
+    let _ = eval.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_re_evaluate_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let line = unreviewed_line(&db, &account).await;
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move { periods::re_evaluate(&pool, firm, client, account.id, march(), user).await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    probe_row_unlocked(
+        &db.pool,
+        "statement_lines",
+        account.firm.as_uuid(),
+        line.as_uuid(),
+    )
+    .await;
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
+}
+
+#[tokio::test]
+async fn the_reopen_writer_locks_the_chain_before_its_first_write() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let line = exception_line(&db, &account).await;
+    review::acknowledge(&db.pool, account.firm, account.client, line, user.as_uuid())
+        .await
+        .unwrap();
+    periods::close(
+        &db.pool,
+        account.firm,
+        account.client,
+        account.id,
+        march(),
+        user,
+    )
+    .await
+    .unwrap();
+    let held = chain_held(&db.pool, account.firm, account.client).await;
+    let writer = tokio::spawn({
+        let (pool, firm, client) = (db.pool.clone(), account.firm, account.client);
+        async move { periods::reopen(&pool, firm, client, account.id, march(), user, "re-open").await }
+    });
+    assert_waiters_hold_only_the_chain(&db.pool).await;
+    if let Some(pid) = period_id(&db.pool, &account).await {
+        probe_row_unlocked(&db.pool, "periods", account.firm.as_uuid(), pid).await;
+    }
+    let close = waiting_close(&db.pool, &account, user);
+    held.commit().await.unwrap();
+    writer.await.unwrap().unwrap();
+    let _ = close.await.unwrap();
+    db.cleanup().await;
 }

@@ -933,7 +933,17 @@ conservative side.
   every path that writes decisions (close, reopen, re-evaluate) takes
   `chain_heads` before the period row too, keeping one order and no cycle;
   `re_evaluate`'s phase 3 and `close`/`reopen` all lock the chain head
-  ahead of `ensure`'s `FOR UPDATE`. A write either lands before the
+  ahead of `ensure`'s `FOR UPDATE`. The order is structural, not
+  documented-and-hoped: every decision-writing transaction is a
+  `DecisionTx`, which locks `recon.chain_heads_lock` inside `begin`/
+  `adopt` before any other statement, and `decisions::insert` /
+  `insert_many` — the only `decision_log` INSERTs, per the architecture
+  check — assert the caller's (firm, client) is in its locked set, so a
+  writer that skipped the lock fails to compile or is refused by name.
+  `sweep` locks every discovered client in sorted order before its first
+  write (`begin_multi` + `lock_more`); `close` probes the account's
+  advisory latch before the chain because the latch is never waited on,
+  so that order cannot re-invert anything. A write either lands before the
   close's lock (the digest sees it) or waits and is refused — the stored
   digest cannot miss a decision that landed. A rule create takes the client's `7264`
   advisory lock around its count+insert so racing creates cannot pass

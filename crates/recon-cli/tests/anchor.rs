@@ -40,7 +40,9 @@ async fn anchors_verify_and_catch_tampering_and_an_owner_rewrite() {
     tenancy::create_client(&db.pool, firm, client, "C")
         .await
         .unwrap();
-    let mut tx = db.pool.begin().await.unwrap();
+    let mut tx = decisions::DecisionTx::begin(&db.pool, firm, client)
+        .await
+        .unwrap();
     for _ in 0..4 {
         decisions::insert(
             &mut tx,
@@ -143,7 +145,9 @@ async fn firm_with_decisions(db: &TestDb, n: usize) -> FirmId {
     tenancy::create_client(&db.pool, firm, client, "C")
         .await
         .unwrap();
-    let mut tx = db.pool.begin().await.unwrap();
+    let mut tx = decisions::DecisionTx::begin(&db.pool, firm, client)
+        .await
+        .unwrap();
     for _ in 0..n {
         decisions::insert(
             &mut tx,

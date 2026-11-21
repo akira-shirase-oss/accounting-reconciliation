@@ -869,7 +869,12 @@ async fn flip_statement<H: FlipHook>(
     flip_timeout: Duration,
 ) -> Result<FlipOutcome, DbError> {
     let rows_read = count_i32(summary.rows_read)?;
-    let mut tx = flip_transaction(pool, flip_timeout).await?;
+    let mut tx = crate::decisions::DecisionTx::adopt(
+        flip_transaction(pool, flip_timeout).await?,
+        dest.firm,
+        dest.client,
+    )
+    .await?;
     if !try_lock(&mut tx, dest.account.as_uuid(), ACCOUNT_LOCK).await? {
         drop(tx);
         discard_for(pool, import, DiscardReason::AccountBusy, actor).await?;
@@ -960,7 +965,7 @@ async fn flip_statement<H: FlipHook>(
 }
 
 async fn discard_as_duplicate(
-    tx: &mut PgConnection,
+    tx: &mut crate::decisions::DecisionTx<'_>,
     import: &StagingImport,
     existing: Uuid,
     summary: &ParseSummary,
@@ -1001,7 +1006,7 @@ async fn discard_as_duplicate(
     .bind(summary.file_hash.0.as_slice())
     .bind(i64::try_from(summary.file_bytes).unwrap_or(i64::MAX))
     .bind(count_i32(summary.rows_read)?)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -1231,7 +1236,7 @@ async fn list_changes(
 /// Holds a staged statement as a revision: the changes listed, the rows moved to the logged
 /// held table, its decision, nothing visible (D-009, D-065).
 async fn hold(
-    tx: &mut PgConnection,
+    tx: &mut crate::decisions::DecisionTx<'_>,
     import: &StagingImport,
     dest: Dest,
     summary: &ParseSummary,
@@ -1251,7 +1256,7 @@ async fn hold(
     )
     .bind(dest.firm.as_uuid())
     .bind(dest.import.as_uuid())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected();
     if moved != u64::from(summary.rows_read) {
@@ -1307,7 +1312,7 @@ async fn hold(
     .bind(plan.overlap_first)
     .bind(plan.overlap_last)
     .bind(i32::try_from(plan.overlap_rows).unwrap_or(i32::MAX))
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -1428,7 +1433,7 @@ struct Completion<'a> {
 
 /// Writes the completion decision and flips the import to `complete`.
 async fn record_completion(
-    tx: &mut PgConnection,
+    tx: &mut crate::decisions::DecisionTx<'_>,
     import: &ImportRef<'_>,
     c: &Completion<'_>,
     from: ImportStatus,
@@ -1496,7 +1501,7 @@ async fn record_completion(
         c.plan
             .map(|p| i32::try_from(p.overlap_rows).unwrap_or(i32::MAX)),
     )
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -1560,7 +1565,7 @@ async fn lock_held(conn: &mut PgConnection, firm: FirmId, id: ImportId) -> Resul
 /// Supersedes every stored line a held revision lists (removed or changed), each with its
 /// own decision in the list's order; refused when one is no longer `unreviewed`.
 async fn supersede_listed(
-    tx: &mut PgConnection,
+    tx: &mut crate::decisions::DecisionTx<'_>,
     firm: FirmId,
     id: ImportId,
     client: ClientId,
@@ -1572,7 +1577,7 @@ async fn supersede_listed(
     )
     .bind(firm.as_uuid())
     .bind(id.as_uuid())
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
     let superseded = sqlx::query(
         "UPDATE recon.statement_lines l
@@ -1583,40 +1588,52 @@ async fn supersede_listed(
     )
     .bind(firm.as_uuid())
     .bind(id.as_uuid())
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?
     .rows_affected();
     if i64::try_from(superseded).ok() != Some(replaced) {
         return Err(DbError::RevisionTouchesDecidedLine);
     }
     // One decision per superseded line, in the list's order (the chain trigger links each).
-    let decided = sqlx::query(
-        "INSERT INTO recon.decision_log
-             (firm_id, client_id, id, subject_kind, subject_id, from_state, to_state,
-              actor_kind, actor_ref, reason_code, evidence, engine_version)
-         SELECT $1, $3, pg_catalog.uuidv7(), 'line', c.line_id, 'unreviewed', 'superseded',
-                $4, $5, 'revision_accepted',
-                pg_catalog.convert_to(pg_catalog.jsonb_build_object(
-                    'import', $2::uuid, 'change', c.change, 'ordinal', c.ordinal)::text, 'UTF8'),
-                $6
-           FROM recon.import_revision_changes c
-          WHERE c.firm_id = $1 AND c.import_id = $2 AND c.line_id IS NOT NULL
-          ORDER BY c.ordinal",
+    let changes = sqlx::query(
+        "SELECT line_id, change, ordinal FROM recon.import_revision_changes
+          WHERE firm_id = $1 AND import_id = $2 AND line_id IS NOT NULL
+          ORDER BY ordinal",
     )
     .bind(firm.as_uuid())
     .bind(id.as_uuid())
-    .bind(client.as_uuid())
-    .bind(actor.kind.code())
-    .bind(actor.reference)
-    .bind(decisions::engine_version())
-    .execute(&mut *tx)
-    .await?
-    .rows_affected();
-    if decided != superseded {
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut evidences = Vec::with_capacity(changes.len());
+    for row in &changes {
+        let change: String = row.try_get("change")?;
+        let ordinal: i32 = row.try_get("ordinal")?;
+        evidences.push(crate::rules::evidence(&serde_json::json!({
+            "import": id.as_uuid(), "change": change, "ordinal": ordinal,
+        }))?);
+    }
+    let rows = changes
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            Ok::<_, sqlx::Error>(crate::decisions::DecisionRow {
+                subject_kind: SubjectKind::Line,
+                subject_id: row.try_get("line_id")?,
+                from_state: Some("unreviewed"),
+                to_state: "superseded",
+                actor_kind: actor.kind,
+                actor_ref: actor.reference,
+                reason_code: "revision_accepted",
+                evidence: evidences[i].as_slice(),
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    if u64::try_from(rows.len()).unwrap_or(u64::MAX) != superseded {
         return Err(DbError::Inconsistent(
             "superseded lines without their decisions".into(),
         ));
     }
+    decisions::insert_many(tx, firm, client, None, &rows).await?;
     Ok(superseded)
 }
 
@@ -1633,7 +1650,21 @@ pub async fn accept_revision(
     actor: Actor<'_>,
     flip_timeout: Duration,
 ) -> Result<ImportRecord, DbError> {
-    let mut tx = flip_transaction(pool, flip_timeout).await?;
+    let client = ClientId::from_uuid(
+        sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT client_id FROM recon.imports WHERE firm_id = $1 AND id = $2",
+        )
+        .bind(firm.as_uuid())
+        .bind(id.as_uuid())
+        .fetch_one(pool)
+        .await?,
+    );
+    let mut tx = crate::decisions::DecisionTx::adopt(
+        flip_transaction(pool, flip_timeout).await?,
+        firm,
+        client,
+    )
+    .await?;
     let held = lock_held(&mut tx, firm, id).await?;
     if !try_lock(&mut tx, held.account.as_uuid(), ACCOUNT_LOCK).await? {
         return Err(DbError::AccountBusy);
@@ -1695,7 +1726,16 @@ pub async fn reject_revision(
     id: ImportId,
     actor: Actor<'_>,
 ) -> Result<ImportRecord, DbError> {
-    let mut tx = pool.begin().await?;
+    let client = ClientId::from_uuid(
+        sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT client_id FROM recon.imports WHERE firm_id = $1 AND id = $2",
+        )
+        .bind(firm.as_uuid())
+        .bind(id.as_uuid())
+        .fetch_one(pool)
+        .await?,
+    );
+    let mut tx = crate::decisions::DecisionTx::begin(pool, firm, client).await?;
     let held = lock_held(&mut tx, firm, id).await?;
     sqlx::query("DELETE FROM recon.import_held_rows WHERE firm_id = $1 AND import_id = $2")
         .bind(firm.as_uuid())
@@ -1947,7 +1987,12 @@ async fn flip_documents<H: FlipHook>(
     flip_timeout: Duration,
 ) -> Result<FlipOutcome, DbError> {
     let rows_read = count_i32(summary.rows_read)?;
-    let mut tx = flip_transaction(pool, flip_timeout).await?;
+    let mut tx = crate::decisions::DecisionTx::adopt(
+        flip_transaction(pool, flip_timeout).await?,
+        import.firm,
+        import.client,
+    )
+    .await?;
     if !try_lock(&mut tx, import.client.as_uuid(), CLIENT_DOCUMENTS_LOCK).await? {
         drop(tx);
         discard_for(pool, import, DiscardReason::AccountBusy, actor).await?;
@@ -2053,7 +2098,7 @@ pub async fn refuse(
     refusal: &Refusal<'_>,
     actor: Actor<'_>,
 ) -> Result<ImportRecord, DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::decisions::DecisionTx::begin(pool, import.firm, import.client).await?;
     lock_staging(&mut tx, &import).await?;
     refuse_in(&mut tx, &import, refusal, actor).await?;
     tx.commit().await?;
@@ -2061,7 +2106,7 @@ pub async fn refuse(
 }
 
 async fn refuse_in(
-    tx: &mut PgConnection,
+    tx: &mut crate::decisions::DecisionTx<'_>,
     import: &StagingImport,
     refusal: &Refusal<'_>,
     actor: Actor<'_>,
@@ -2107,7 +2152,7 @@ async fn refuse_in(
     // was lost (`409`, the import left to the sweeper) — found by the hostile drill.
     .bind(i64::try_from(refusal.file_bytes.min(MAX_UPLOAD_BYTES)).unwrap_or(i64::MAX))
     .bind(refusal.question.as_ref().map(Json))
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
     Ok(())
 }
@@ -2130,7 +2175,7 @@ async fn discard_for(
     reason: DiscardReason,
     actor: Actor<'_>,
 ) -> Result<bool, DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::decisions::DecisionTx::begin(pool, import.firm, import.client).await?;
     match lock_staging(&mut tx, &import).await {
         Ok(_) => {}
         Err(DbError::LeaseLost) => return Ok(false),
@@ -2180,21 +2225,53 @@ pub struct SweepReport {
 /// decision) and deletes up to `max_rows` staged rows (of each staging table) that belong
 /// to finished imports.
 pub async fn sweep(pool: &PgPool, max_imports: i64, max_rows: i64) -> Result<SweepReport, DbError> {
-    let mut tx = pool.begin().await?;
+    let mut tx = crate::decisions::DecisionTx::begin_multi(pool).await?;
+    // Candidates are read without a row lock: taking `imports` FOR UPDATE
+    // before the chain heads would invert the order every other writer keeps
+    // (a flip locks the chain, then its imports row — sweep locking the row
+    // first and then the chain is the 40P01 shape). The discard below re-locks
+    // and re-checks each row once its chain is held.
     let expired = sqlx::query(
-        "WITH expired AS (
-             SELECT firm_id, id FROM recon.imports
-              WHERE status = 'staging' AND lease_until < now()
-              ORDER BY lease_until
-              LIMIT $1
-                FOR UPDATE SKIP LOCKED)
-         UPDATE recon.imports i
-            SET status = 'discarded', discard_reason = 'lease_expired'
-           FROM expired e
-          WHERE i.firm_id = e.firm_id AND i.id = e.id
-         RETURNING i.firm_id, i.id, i.client_id",
+        "SELECT firm_id, id, client_id FROM recon.imports
+          WHERE status = 'staging' AND lease_until < now()
+          ORDER BY lease_until
+          LIMIT $1",
     )
     .bind(max_imports)
+    .fetch_all(&mut *tx)
+    .await?;
+    // Every client's chain head is locked before its first write here, in a
+    // sorted order so two sweeps or a sweep and a close can't cycle.
+    let mut pairs: Vec<(Uuid, Uuid)> = expired
+        .iter()
+        .map(|row| Ok((row.try_get("firm_id")?, row.try_get("client_id")?)))
+        .collect::<Result<_, sqlx::Error>>()?;
+    pairs.sort_unstable();
+    pairs.dedup();
+    for (f, c) in pairs {
+        tx.lock_more(FirmId::from_uuid(f), ClientId::from_uuid(c))
+            .await?;
+    }
+    let expired = sqlx::query(
+        "UPDATE recon.imports i
+            SET status = 'discarded', discard_reason = 'lease_expired'
+           FROM (SELECT firm_id, id FROM unnest($1::uuid[], $2::uuid[]) AS u(firm_id, id)) e
+          WHERE i.firm_id = e.firm_id AND i.id = e.id
+            AND i.status = 'staging' AND i.lease_until < now()
+         RETURNING i.firm_id, i.id, i.client_id",
+    )
+    .bind(
+        expired
+            .iter()
+            .map(|r| r.try_get::<Uuid, _>("firm_id"))
+            .collect::<Result<Vec<_>, _>>()?,
+    )
+    .bind(
+        expired
+            .iter()
+            .map(|r| r.try_get::<Uuid, _>("id"))
+            .collect::<Result<Vec<_>, _>>()?,
+    )
     .fetch_all(&mut *tx)
     .await?;
     for row in &expired {
