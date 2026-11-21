@@ -930,10 +930,15 @@ async fn rules_and_periods_keep_their_tenant() {
         rules::RuleError::NotFound
     ));
     assert!(
-        rules::list(&db.pool, other.firm, other.client)
-            .await
-            .unwrap()
-            .is_empty()
+        rules::list(
+            &db.pool,
+            other.firm,
+            other.client,
+            rules::RuleListFilter::All,
+        )
+        .await
+        .unwrap()
+        .is_empty()
     );
     assert!(matches!(
         periods::close(
@@ -1067,9 +1072,14 @@ async fn a_rules_versions_are_capped() {
         matches!(refused, Err(rules::RuleError::VersionCap)),
         "the cap+1'th proposal answered {refused:?} — the version history must be bounded"
     );
-    let listed = rules::list(&db.pool, account.firm, account.client)
-        .await
-        .unwrap();
+    let listed = rules::list(
+        &db.pool,
+        account.firm,
+        account.client,
+        rules::RuleListFilter::Active,
+    )
+    .await
+    .unwrap();
     assert!(
         listed[0].versions.len()
             <= usize::try_from(rules::MAX_VERSIONS_PER_RULE).unwrap_or(usize::MAX)
@@ -3034,5 +3044,120 @@ async fn an_exclusion_search_past_its_deadline_is_refused() {
         "a lapsed exclusion deadline must refuse by name, got {refused:?}"
     );
     tx.rollback().await.unwrap();
+    db.cleanup().await;
+}
+
+/// S2-E: create → retire cannot grow the rule table unboundedly. The create
+/// cap counts live rules so retiring frees a slot (N7) — but a separate
+/// ceiling counts every row the client ever made, or a `ManageRules` user loops
+/// create → retire until any viewer's GET loads the whole table. The thousand
+/// retired rules are seeded directly; only the refusing create exercises the
+/// code under test.
+#[tokio::test]
+async fn retired_rules_still_count_toward_the_total_ceiling() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    sqlx::query(
+        "INSERT INTO recon.rules (firm_id, id, client_id, name, status)
+         SELECT $1, gen_random_uuid(), $2, 'retired ' || g, 'retired'
+           FROM generate_series(1, $3) g",
+    )
+    .bind(account.firm.as_uuid())
+    .bind(account.client.as_uuid())
+    .bind(rules::MAX_TOTAL_RULES_PER_CLIENT)
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let (predicate, action) = fee_rule();
+    let refused = rules::create(
+        &db.pool,
+        account.firm,
+        account.client,
+        user,
+        "one past the total ceiling",
+        &predicate,
+        &action,
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(rules::RuleError::Limit)),
+        "create past the total ceiling answered {refused:?} — retired rows must still count"
+    );
+    db.cleanup().await;
+}
+
+/// S2-E: the listing defaults to live rules — retired rules are history and
+/// load only on request, and one windowed query serves every rule's versions
+/// (no per-rule round-trip).
+#[tokio::test]
+async fn the_rule_list_defaults_to_live_rules() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let (predicate, action) = fee_rule();
+    let kept = rules::create(
+        &db.pool,
+        account.firm,
+        account.client,
+        user,
+        "kept",
+        &predicate,
+        &action,
+    )
+    .await
+    .unwrap();
+    let gone = rules::create(
+        &db.pool,
+        account.firm,
+        account.client,
+        user,
+        "gone",
+        &predicate,
+        &action,
+    )
+    .await
+    .unwrap();
+    rules::retire(&db.pool, account.firm, account.client, gone.id, user)
+        .await
+        .unwrap();
+
+    let active = rules::list(
+        &db.pool,
+        account.firm,
+        account.client,
+        rules::RuleListFilter::Active,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        active.len(),
+        1,
+        "the default listing must not load retired rules: {active:?}"
+    );
+    assert_eq!(active[0].id, kept.id);
+    assert_eq!(active[0].versions.len(), 1, "versions must still arrive");
+
+    let retired = rules::list(
+        &db.pool,
+        account.firm,
+        account.client,
+        rules::RuleListFilter::Retired,
+    )
+    .await
+    .unwrap();
+    assert_eq!(retired.len(), 1);
+    assert_eq!(retired[0].id, gone.id);
+    assert_eq!(retired[0].versions.len(), 1, "retired history still loads");
+
+    let all = rules::list(
+        &db.pool,
+        account.firm,
+        account.client,
+        rules::RuleListFilter::All,
+    )
+    .await
+    .unwrap();
+    assert_eq!(all.len(), 2);
     db.cleanup().await;
 }

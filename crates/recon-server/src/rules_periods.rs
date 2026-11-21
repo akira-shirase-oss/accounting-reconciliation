@@ -4,7 +4,7 @@
 //! person with a role, a CSRF'd session and a decision in the same transaction.
 
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::Json;
 use recon_db::review::ReviewError;
@@ -185,16 +185,37 @@ fn rule_json(r: &rules::Rule) -> Value {
 }
 
 /// `GET …/rules` — the client's rules and their versions (read is any role's right).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListRulesQuery {
+    /// `active` (the default), `retired`, or `all` — retired rules are history
+    /// and load only on request (S2-E).
+    status: Option<String>,
+}
+
 pub async fn list_rules(
     State(state): State<AppState>,
     Extension(auth): Extension<Auth>,
     Path((firm, client)): Path<(String, String)>,
+    Query(query): Query<ListRulesQuery>,
 ) -> ApiResult {
     let (firm, client) = path_ids(&firm, &client)?;
     if let Some(session) = authorize(&auth, firm, Act::Read)? {
         session.client_scope(&state.pool, client).await?;
     }
-    let items: Vec<Value> = rules::list(&state.pool, firm, client)
+    let filter = match query.status.as_deref() {
+        None | Some("active") => rules::RuleListFilter::Active,
+        Some("retired") => rules::RuleListFilter::Retired,
+        Some("all") => rules::RuleListFilter::All,
+        Some(_) => {
+            return Err(ApiError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_status",
+                "status is 'active', 'retired' or 'all'",
+            ));
+        }
+    };
+    let items: Vec<Value> = rules::list(&state.pool, firm, client, filter)
         .await?
         .iter()
         .map(rule_json)

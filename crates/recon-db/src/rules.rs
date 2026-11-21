@@ -15,8 +15,12 @@ use uuid::Uuid;
 use crate::DbError;
 use crate::decisions::{self, NewDecision};
 
-/// The most rules one client may hold (bounded everything).
+/// The most live (non-retired) rules one client may hold (bounded everything).
 pub const MAX_RULES_PER_CLIENT: i64 = 200;
+/// The most rules one client may ever hold, retired included: retiring frees a
+/// live slot but cannot grow the table past this ceiling, or a `ManageRules`
+/// user loops create → retire until every GET loads the whole table (S2-E).
+pub const MAX_TOTAL_RULES_PER_CLIENT: i64 = 1000;
 /// The most versions one rule may hold — the history is bounded (S2-7).
 pub const MAX_VERSIONS_PER_RULE: i32 = 100;
 /// The advisory-lock space serializing one client's rule creates, so the
@@ -24,6 +28,19 @@ pub const MAX_VERSIONS_PER_RULE: i32 = 100;
 const RULES_LOCK: i64 = 7264;
 /// The most rules one evaluation pass compiles.
 const MAX_EVALUATED_RULES: i64 = 500;
+
+/// Which rules `list` returns: `Active` is the default — retired rules are
+/// history and load only on request (S2-E).
+#[derive(Debug, Clone, Copy)]
+pub enum RuleListFilter {
+    /// Rules whose status is `active` (the default listing).
+    Active,
+    /// Rules whose status is `retired`.
+    Retired,
+    /// Every rule the client ever created (bounded by
+    /// [`MAX_TOTAL_RULES_PER_CLIENT`]).
+    All,
+}
 
 /// A rule (its current state; its versions are the history).
 #[derive(Debug)]
@@ -202,6 +219,16 @@ pub async fn create(
     .fetch_one(&mut *tx)
     .await?;
     if count >= MAX_RULES_PER_CLIENT {
+        return Err(RuleError::Limit);
+    }
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM recon.rules WHERE firm_id = $1 AND client_id = $2",
+    )
+    .bind(firm.as_uuid())
+    .bind(client.as_uuid())
+    .fetch_one(&mut *tx)
+    .await?;
+    if total >= MAX_TOTAL_RULES_PER_CLIENT {
         return Err(RuleError::Limit);
     }
     let id = Uuid::now_v7();
@@ -474,49 +501,76 @@ pub async fn retire(
 }
 
 /// The client's rules with their versions (current state — history is the log).
-pub async fn list(pool: &PgPool, firm: FirmId, client: ClientId) -> Result<Vec<Rule>, DbError> {
+pub async fn list(
+    pool: &PgPool,
+    firm: FirmId,
+    client: ClientId,
+    filter: RuleListFilter,
+) -> Result<Vec<Rule>, DbError> {
+    let wanted: Option<&str> = match filter {
+        RuleListFilter::Active => Some("active"),
+        RuleListFilter::Retired => Some("retired"),
+        RuleListFilter::All => None,
+    };
     let rule_rows = sqlx::query(
         "SELECT id, name, active_version, status FROM recon.rules
-          WHERE firm_id = $1 AND client_id = $2 ORDER BY id",
+          WHERE firm_id = $1 AND client_id = $2
+            AND ($3::text IS NULL OR status = $3) ORDER BY id",
     )
     .bind(firm.as_uuid())
     .bind(client.as_uuid())
+    .bind(wanted)
     .fetch_all(pool)
     .await?;
+    let ids: Vec<Uuid> = rule_rows
+        .iter()
+        .map(|r| r.try_get::<Uuid, _>("id"))
+        .collect::<Result<_, _>>()?;
+    // One version query for the whole page, latest first per rule — not one
+    // query per rule, or a full client turns one GET into hundreds of
+    // round-trips (S2-E).
+    let version_rows = sqlx::query(
+        "SELECT rule_id, version, predicate, action, action_arg, auto_apply,
+                status, proposed_by, approved_by
+           FROM (SELECT rule_id, version, predicate, action, action_arg,
+                        auto_apply, status, proposed_by, approved_by,
+                        ROW_NUMBER() OVER (PARTITION BY rule_id
+                                           ORDER BY version DESC) AS rn
+                   FROM recon.rule_versions
+                  WHERE firm_id = $1 AND rule_id = ANY($2)) v
+          WHERE rn <= $3 ORDER BY rule_id, version",
+    )
+    .bind(firm.as_uuid())
+    .bind(&ids)
+    .bind(i64::from(MAX_VERSIONS_PER_RULE))
+    .fetch_all(pool)
+    .await?;
+    let mut by_rule: std::collections::HashMap<Uuid, Vec<RuleVersionRow>> =
+        std::collections::HashMap::with_capacity(rule_rows.len());
+    for v in &version_rows {
+        by_rule
+            .entry(v.try_get::<Uuid, _>("rule_id")?)
+            .or_default()
+            .push(RuleVersionRow {
+                version: v.try_get("version")?,
+                predicate: serde_json::from_value(v.try_get("predicate")?)
+                    .map_err(|e| DbError::Inconsistent(format!("predicate json: {e}")))?,
+                action: action_from(v.try_get("action")?, v.try_get("action_arg")?),
+                auto_apply: v.try_get("auto_apply")?,
+                status: v.try_get("status")?,
+                proposed_by: v.try_get("proposed_by")?,
+                approved_by: v.try_get("approved_by")?,
+            });
+    }
     let mut rules = Vec::with_capacity(rule_rows.len());
     for r in &rule_rows {
-        let mut versions = sqlx::query(
-            "SELECT version, predicate, action, action_arg, auto_apply, status,
-                    proposed_by, approved_by
-               FROM recon.rule_versions
-              WHERE firm_id = $1 AND rule_id = $2 ORDER BY version DESC LIMIT $3",
-        )
-        .bind(firm.as_uuid())
-        .bind(r.try_get::<Uuid, _>("id")?)
-        .bind(i64::from(MAX_VERSIONS_PER_RULE))
-        .fetch_all(pool)
-        .await?;
-        versions.reverse();
+        let id: Uuid = r.try_get("id")?;
         rules.push(Rule {
-            id: r.try_get("id")?,
+            id,
             name: r.try_get("name")?,
             active_version: r.try_get("active_version")?,
             status: r.try_get("status")?,
-            versions: versions
-                .iter()
-                .map(|v| {
-                    Ok(RuleVersionRow {
-                        version: v.try_get("version")?,
-                        predicate: serde_json::from_value(v.try_get("predicate")?)
-                            .map_err(|e| DbError::Inconsistent(format!("predicate json: {e}")))?,
-                        action: action_from(v.try_get("action")?, v.try_get("action_arg")?),
-                        auto_apply: v.try_get("auto_apply")?,
-                        status: v.try_get("status")?,
-                        proposed_by: v.try_get("proposed_by")?,
-                        approved_by: v.try_get("approved_by")?,
-                    })
-                })
-                .collect::<Result<_, DbError>>()?,
+            versions: by_rule.remove(&id).unwrap_or_default(),
         });
     }
     Ok(rules)

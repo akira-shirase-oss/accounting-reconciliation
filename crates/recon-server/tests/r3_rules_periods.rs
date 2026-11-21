@@ -1132,3 +1132,79 @@ async fn a_preparer_cannot_acknowledge_an_exception() {
     .unwrap();
     assert!(!acked);
 }
+
+/// S2-E: `GET …/rules` defaults to live rules — retired rules are history and
+/// load only on request (`status=retired` or `status=all`); an unknown status
+/// is refused by name.
+#[tokio::test]
+async fn the_rule_list_defaults_to_live_rules() {
+    let db = TestDb::new().await;
+    let state = checked(&db);
+    let seed = seed(&state).await;
+    let (rt, rc, _) = enrolled(&state, &db.pool, &seed, "reviewer").await;
+    let (ot, oc, _) = enrolled(&state, &db.pool, &seed, "owner").await;
+
+    let (s, body) = call(
+        &state,
+        session(
+            post_json(
+                &rules_path(&seed),
+                &exclude_rule("fees", "bank fee", "non_business"),
+            ),
+            &rt,
+            &rc,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED, "{body}");
+    let rule = body["rule"]["id"].as_str().unwrap().to_owned();
+    let (s, body) = call(
+        &state,
+        session(
+            post_json(&format!("{}/{rule}/retire", rules_path(&seed)), &json!({})),
+            &ot,
+            &oc,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+
+    // The default listing carries nothing retired.
+    let (s, body) = call(&state, session(get(&rules_path(&seed)), &rt, &rc)).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["items"].as_array().unwrap().len(),
+        0,
+        "a retired rule must not load by default: {body}"
+    );
+    // On request, history still loads — retired only, or the whole table.
+    for status in ["retired", "all"] {
+        let (s, body) = call(
+            &state,
+            session(
+                get(&format!("{}?status={status}", rules_path(&seed))),
+                &rt,
+                &rc,
+            ),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["items"].as_array().unwrap().len(),
+            1,
+            "?status={status}: {body}"
+        );
+    }
+    // An unknown status is refused by name, not silently widened.
+    let (s, body) = call(
+        &state,
+        session(
+            get(&format!("{}?status=bogus", rules_path(&seed))),
+            &rt,
+            &rc,
+        ),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["error"]["code"], "invalid_status", "{body}");
+}
