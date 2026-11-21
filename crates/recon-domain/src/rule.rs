@@ -19,15 +19,16 @@ pub const MAX_VALUE_BYTES: usize = 200;
 pub const REGEX_COMPILED_LIMIT: usize = 10 * 1024;
 /// The most nested groups/classes a regex predicate may use — bounds parse depth.
 pub const REGEX_NEST_LIMIT: u32 = 32;
-/// The most narration bytes × predicates one re-evaluation may scan — the
-/// `PikeVM` cost is linear in searched bytes, so the bound counts the real work
-/// (S1-2).
+/// The most narration bytes × NFA states one evaluation may scan — `PikeVM`
+/// cost is linear in searched bytes per live NFA state, so the bound counts
+/// the real work, not the rule count (S2-B).
 pub const MAX_EVALUATION_WORK_BYTES: u64 = 128 * 1024 * 1024;
 
-/// `true` when scanning `line_bytes` of narrations under `predicates` rules
-/// exceeds the re-evaluation bound — the caller refuses by name.
-pub fn evaluation_too_big(line_bytes: u64, predicates: usize) -> bool {
-    line_bytes.saturating_mul(predicates as u64) > MAX_EVALUATION_WORK_BYTES
+/// `true` when scanning `line_bytes` of narrations under predicates carrying
+/// `work_states` NFA states in total exceeds the evaluation bound — the caller
+/// refuses by name.
+pub fn evaluation_too_big(line_bytes: u64, work_states: usize) -> bool {
+    line_bytes.saturating_mul(work_states as u64) > MAX_EVALUATION_WORK_BYTES
 }
 
 /// What a text clause does to a normalized field (D-015).
@@ -284,6 +285,15 @@ impl CompiledPredicate {
             regex,
             cache,
         })
+    }
+
+    /// The compiled NFA's state count — the multiplier on every searched byte
+    /// (S2-B). A non-regex predicate costs a bounded string scan per byte, so
+    /// it weighs 1.
+    pub fn work_states(&self) -> usize {
+        self.regex
+            .as_ref()
+            .map_or(1, |vm| vm.get_nfa().states().len())
     }
 
     /// `true` when every clause of the predicate holds for the line.

@@ -518,7 +518,30 @@ pub async fn re_evaluate(
     month: Date,
     user: UserId,
 ) -> Result<ReEvaluation, PeriodError> {
-    let _permit = re_evaluation_permit(firm)?;
+    re_evaluate_within(
+        pool,
+        firm,
+        client,
+        account,
+        month,
+        user,
+        RE_EVALUATION_DEADLINE,
+    )
+    .await
+}
+
+/// [`re_evaluate`] with the caller's own bound — the production path passes
+/// [`RE_EVALUATION_DEADLINE`]; a tighter bound lets a caller refuse sooner.
+pub async fn re_evaluate_within(
+    pool: &PgPool,
+    firm: FirmId,
+    client: ClientId,
+    account: AccountId,
+    month: Date,
+    user: UserId,
+    bound: std::time::Duration,
+) -> Result<ReEvaluation, PeriodError> {
+    let permit = re_evaluation_permit(firm)?;
     // Phase 1 — short read transaction, no row lock: the month's rules and lines
     // are copied out so the evaluation runs against a snapshot.
     let (compiled, lines) = {
@@ -561,11 +584,21 @@ pub async fn re_evaluate(
         (compiled, lines)
     };
     // Phase 2 — evaluate outside any transaction, deadline-bound; the row lock is
-    // not held while the blocking worker runs (N2).
-    let (compiled, proposals, truncated) =
-        tokio::time::timeout(RE_EVALUATION_DEADLINE, run_evaluation(compiled, &lines))
-            .await
-            .map_err(|_| PeriodError::EvaluationTooLarge)??;
+    // not held while the blocking worker runs (N2). The permit lives inside the
+    // worker, so a timed-out call cannot free the firm's slot while the orphan
+    // still burns the blocking pool (S2-B), and the worker checks the deadline
+    // itself so the orphan stops rather than running to completion.
+    let deadline = std::time::Instant::now() + bound;
+    let outcome = tokio::time::timeout(
+        bound,
+        run_evaluation(firm, client, compiled, &lines, deadline, permit),
+    )
+    .await
+    .map_err(|_| PeriodError::EvaluationTooLarge)??;
+    let (compiled, proposals, truncated) = match outcome {
+        EvalOutcome::Done(done) => done,
+        EvalOutcome::TimedOut => return Err(PeriodError::EvaluationTooLarge),
+    };
     let rule_versions: Vec<serde_json::Value> = compiled
         .iter()
         .map(|(id, v, _, _)| serde_json::json!({"rule": id, "version": v}))
@@ -617,7 +650,9 @@ static RE_EVALUATION_PERMITS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<Uuid, std::sync::Arc<tokio::sync::Semaphore>>>,
 > = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
-fn re_evaluation_permit(firm: FirmId) -> Result<tokio::sync::OwnedSemaphorePermit, PeriodError> {
+pub(crate) fn re_evaluation_permit(
+    firm: FirmId,
+) -> Result<tokio::sync::OwnedSemaphorePermit, PeriodError> {
     let semaphore = {
         let mut map = RE_EVALUATION_PERMITS
             .lock()
@@ -634,17 +669,33 @@ fn re_evaluation_permit(firm: FirmId) -> Result<tokio::sync::OwnedSemaphorePermi
 }
 
 /// The compiled form of one active rule for [`run_evaluation`].
-type CompiledRule = (Uuid, i32, CompiledPredicate, RuleAction);
+#[doc(hidden)]
+pub type CompiledRule = (Uuid, i32, CompiledPredicate, RuleAction);
 
-/// The lines × rules × bytes bound (S1-2): `PikeVM` cost is linear in the
-/// searched narration bytes, so the bound counts the real work and the refusal
-/// names it. 10k lines of 8 KiB narrations under a handful of rules would
-/// otherwise wedge a Tokio worker while the row lock is held — the search runs
-/// in a blocking worker, bounded.
+/// What the blocking worker reports back (S2-B): `Done` carries the compiled
+/// rules (their versions go into the decision's evidence) and the proposals;
+/// `TimedOut` means the worker itself saw the deadline mid-run and stopped —
+/// the permit it still holds frees when it returns, not when the caller's
+/// timeout fired.
+enum EvalOutcome {
+    Done((Vec<CompiledRule>, Vec<RuleProposal>, bool)),
+    TimedOut,
+}
+
+/// The lines' bytes × the rules' NFA states bound (S2-B): `PikeVM` cost is
+/// linear in searched bytes per live NFA state — a handful of wide regexes can
+/// cost more than hundreds of literal rules, so the bound counts states, not
+/// rules. The search runs on a blocking worker that carries the firm's permit
+/// and checks the deadline every line, so a timed-out evaluation stops instead
+/// of burning the pool as an orphan while the next evaluation queues behind it.
 async fn run_evaluation(
+    firm: FirmId,
+    client: ClientId,
     compiled: Vec<CompiledRule>,
     lines: &[sqlx::postgres::PgRow],
-) -> Result<(Vec<CompiledRule>, Vec<RuleProposal>, bool), PeriodError> {
+    deadline: std::time::Instant,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<EvalOutcome, PeriodError> {
     let mut owned: Vec<(Uuid, String, Option<String>, i64, Uuid)> = Vec::with_capacity(lines.len());
     let mut searched_bytes: u64 = 0;
     for line in lines {
@@ -658,14 +709,25 @@ async fn run_evaluation(
             line.try_get("account_id")?,
         ));
     }
-    if rule::evaluation_too_big(searched_bytes, compiled.len()) {
+    let work_states: usize = compiled.iter().map(|(_, _, p, _)| p.work_states()).sum();
+    if rule::evaluation_too_big(searched_bytes, work_states) {
         return Err(PeriodError::EvaluationTooLarge);
     }
     tokio::task::spawn_blocking(move || {
+        // Held until the search actually ends — a timed-out caller must not
+        // free the firm's slot while this worker still burns (S2-B).
+        let _permit = permit;
+        #[cfg(feature = "test-support")]
+        crate::testing::eval_gate_wait(firm.as_uuid(), client.as_uuid());
         let mut compiled = compiled;
         let mut proposals = Vec::new();
         let mut truncated = false;
         'lines: for (id, narration, counterparty, amount_minor, account) in &owned {
+            if std::time::Instant::now() >= deadline {
+                return Ok(EvalOutcome::TimedOut);
+            }
+            #[cfg(feature = "test-support")]
+            crate::testing::EVAL_LINES_CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let facts = rule::LineFacts {
                 narration,
                 counterparty: counterparty.as_deref(),
@@ -688,8 +750,27 @@ async fn run_evaluation(
                 }
             }
         }
-        Ok((compiled, proposals, truncated))
+        Ok(EvalOutcome::Done((compiled, proposals, truncated)))
     })
     .await
     .map_err(|e| DbError::Inconsistent(format!("re-evaluation worker: {e}")))?
+}
+
+/// `run_evaluation` for the S2-B proofs: `true` when the worker itself hit the
+/// deadline and stopped, `false` when it finished — the distinction the caller
+/// flattens into `EvaluationTooLarge`.
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub async fn run_evaluation_for_test(
+    firm: FirmId,
+    client: ClientId,
+    compiled: Vec<CompiledRule>,
+    lines: &[sqlx::postgres::PgRow],
+    deadline: std::time::Instant,
+    permit: tokio::sync::OwnedSemaphorePermit,
+) -> Result<bool, PeriodError> {
+    Ok(matches!(
+        run_evaluation(firm, client, compiled, lines, deadline, permit).await?,
+        EvalOutcome::TimedOut
+    ))
 }

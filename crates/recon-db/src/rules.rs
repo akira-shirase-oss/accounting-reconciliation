@@ -559,6 +559,12 @@ pub(crate) async fn active_rules(
         .collect()
 }
 
+/// The exclusion search's wall-clock bound (S2-B): the work runs inside the
+/// flip's transaction holding the account latch, so an unbounded search would
+/// stall the account and the worker alike — the worker also checks the
+/// deadline itself every line and stops instead of finishing as an orphan.
+const EXCLUSION_DEADLINE: std::time::Duration = std::time::Duration::from_secs(15);
+
 /// The flip's automatic exclusions (D-015): every line this import published is
 /// evaluated against the client's auto-apply rules; a matched line lands `excluded`
 /// with a rule decision naming the version that made it. Runs inside the flip's
@@ -568,6 +574,17 @@ pub async fn apply_exclusions(
     firm: FirmId,
     client: ClientId,
     import: Uuid,
+) -> Result<u32, DbError> {
+    apply_exclusions_within(conn, firm, client, import, EXCLUSION_DEADLINE).await
+}
+
+/// [`apply_exclusions`] with the caller's own bound.
+pub async fn apply_exclusions_within(
+    conn: &mut crate::decisions::DecisionTx<'_>,
+    firm: FirmId,
+    client: ClientId,
+    import: Uuid,
+    bound: std::time::Duration,
 ) -> Result<u32, DbError> {
     let rules = active_rules(conn, firm, client, true).await?;
     if rules.is_empty() {
@@ -594,10 +611,10 @@ pub async fn apply_exclusions(
     .bind(import)
     .fetch_all(&mut **conn)
     .await?;
-    // The work bound (N1): the same lines × rules × bytes budget re-evaluation
-    // carries, checked before the search runs on a blocking worker — the flip's
-    // transaction holds the account lock, so an unbounded search would stall
-    // the account and a Tokio worker alike.
+    // The work bound (S2-B): the same lines' bytes × NFA states budget
+    // re-evaluation carries, checked before the search runs on a blocking
+    // worker — the flip's transaction holds the account lock, so an unbounded
+    // search would stall the account and a Tokio worker alike.
     let mut owned: Vec<(Uuid, String, Option<String>, i64, Uuid)> = Vec::with_capacity(lines.len());
     let mut searched_bytes: u64 = 0;
     for line in &lines {
@@ -611,32 +628,47 @@ pub async fn apply_exclusions(
             line.try_get("account_id")?,
         ));
     }
-    if rule::evaluation_too_big(searched_bytes, compiled.len()) {
+    let work_states: usize = compiled.iter().map(|entry| entry.2.work_states()).sum();
+    if rule::evaluation_too_big(searched_bytes, work_states) {
         return Err(DbError::EvaluationTooLarge);
     }
-    let matched = tokio::task::spawn_blocking(move || {
-        let mut compiled = compiled;
-        let mut matched: Vec<(Uuid, Uuid, i32, String)> = Vec::new();
-        for (id, narration, counterparty, amount_minor, account) in &owned {
-            let facts = rule::LineFacts {
-                narration,
-                counterparty: counterparty.as_deref(),
-                amount_minor: *amount_minor,
-                account: *account,
-            };
-            for entry in &mut compiled {
-                if entry.2.matches(&facts) {
-                    if let RuleAction::Exclude { reason } = &entry.3 {
-                        matched.push((*id, entry.0, entry.1, reason.clone()));
+    let deadline = std::time::Instant::now() + bound;
+    let matched = tokio::time::timeout(
+        bound,
+        tokio::task::spawn_blocking(move || {
+            #[cfg(feature = "test-support")]
+            crate::testing::exclusion_gate_wait(firm.as_uuid(), client.as_uuid());
+            let mut compiled = compiled;
+            let mut matched: Vec<(Uuid, Uuid, i32, String)> = Vec::new();
+            'lines: for (id, narration, counterparty, amount_minor, account) in &owned {
+                if std::time::Instant::now() >= deadline {
+                    return None;
+                }
+                #[cfg(feature = "test-support")]
+                crate::testing::EVAL_LINES_CHECKED
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let facts = rule::LineFacts {
+                    narration,
+                    counterparty: counterparty.as_deref(),
+                    amount_minor: *amount_minor,
+                    account: *account,
+                };
+                for entry in &mut compiled {
+                    if entry.2.matches(&facts) {
+                        if let RuleAction::Exclude { reason } = &entry.3 {
+                            matched.push((*id, entry.0, entry.1, reason.clone()));
+                        }
+                        continue 'lines; // first matching rule wins
                     }
-                    break; // first matching rule wins
                 }
             }
-        }
-        matched
-    })
+            Some(matched)
+        }),
+    )
     .await
-    .map_err(|e| DbError::Inconsistent(format!("exclusion worker: {e}")))?;
+    .map_err(|_| DbError::EvaluationTooLarge)?
+    .map_err(|e| DbError::Inconsistent(format!("exclusion worker: {e}")))?
+    .ok_or(DbError::EvaluationTooLarge)?;
     if matched.is_empty() {
         return Ok(0);
     }

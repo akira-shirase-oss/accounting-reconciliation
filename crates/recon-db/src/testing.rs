@@ -280,6 +280,97 @@ impl Drop for TestDb {
     }
 }
 
+/// Lines an evaluation worker has checked — the S2-B tests read it to prove a
+/// deadline-expired worker stopped early instead of scanning to the end.
+pub static EVAL_LINES_CHECKED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// A gate the next evaluation worker parks on — lets a test hold a worker open
+/// past its deadline to prove what still holds the firm's permit (S2-B). The
+/// gate is keyed by `(firm, client)` and consulted only by a worker evaluating
+/// that client, so a parallel test's worker cannot steal it.
+#[derive(Clone)]
+pub struct EvalGate {
+    arrived: std::sync::Arc<std::sync::Barrier>,
+    release: tokio::sync::mpsc::Sender<()>,
+}
+
+type GateEntry = (
+    std::sync::Arc<std::sync::Barrier>,
+    tokio::sync::mpsc::Receiver<()>,
+);
+type GateMap = std::sync::Mutex<std::collections::HashMap<(Uuid, Uuid), GateEntry>>;
+static EVAL_GATES: std::sync::LazyLock<GateMap> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+static EXCLUSION_GATES: std::sync::LazyLock<GateMap> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+impl EvalGate {
+    /// Parks the next `re_evaluate` worker for `client` until [`EvalGate::release`].
+    pub fn install(firm: recon_domain::FirmId, client: recon_domain::ClientId) -> Self {
+        Self::arm(&EVAL_GATES, firm.as_uuid(), client.as_uuid())
+    }
+
+    /// Parks the next `apply_exclusions` worker for `client` until [`EvalGate::release`].
+    pub fn install_exclusion(firm: recon_domain::FirmId, client: recon_domain::ClientId) -> Self {
+        Self::arm(&EXCLUSION_GATES, firm.as_uuid(), client.as_uuid())
+    }
+
+    fn arm(map: &'static GateMap, firm: Uuid, client: Uuid) -> Self {
+        let arrived = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        map.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert((firm, client), (arrived.clone(), rx));
+        Self {
+            arrived,
+            release: tx,
+        }
+    }
+
+    /// Blocks until the worker has parked — afterwards the firm's permit is
+    /// provably held by that worker, not by the caller's frame.
+    pub fn wait_arrived(&self) {
+        self.arrived.wait();
+    }
+
+    /// Lets the parked worker continue.
+    pub async fn release(&self) {
+        let _ = self.release.send(()).await;
+    }
+}
+
+/// The worker's side of a gate: blocks until the test's [`EvalGate::release`].
+/// A no-op when no gate is armed for this client; consumed on use so it arms once.
+fn gate_wait(map: &GateMap, firm: Uuid, client: Uuid) {
+    let taken = map
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&(firm, client));
+    if let Some((arrived, mut release)) = taken {
+        arrived.wait();
+        let _ = release.blocking_recv();
+    }
+}
+
+/// The `re_evaluate` worker's gate.
+pub fn eval_gate_wait(firm: Uuid, client: Uuid) {
+    gate_wait(&EVAL_GATES, firm, client);
+}
+
+/// The `apply_exclusions` worker's gate.
+pub fn exclusion_gate_wait(firm: Uuid, client: Uuid) {
+    gate_wait(&EXCLUSION_GATES, firm, client);
+}
+
+/// Acquires a firm's re-evaluation permit directly — holds the slot so a
+/// `re_evaluate` under test answers `ReEvaluationBusy` deterministically.
+pub fn re_evaluation_permit(
+    firm: recon_domain::FirmId,
+) -> Result<tokio::sync::OwnedSemaphorePermit, crate::periods::PeriodError> {
+    crate::periods::re_evaluation_permit(firm)
+}
+
 #[cfg(test)]
 mod tests {
     use super::host_and_query;

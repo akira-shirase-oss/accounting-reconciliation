@@ -2749,3 +2749,268 @@ async fn the_reopen_writer_locks_the_chain_before_its_first_write() {
     let _ = close.await.unwrap();
     db.cleanup().await;
 }
+
+// --- S2-B: the permit and the deadline bound the CPU ---------------------------------------------------
+
+/// A firm's second re-evaluation while one is in flight is refused by name —
+/// the permit is one per firm so a tenant cannot wedge the blocking pool.
+#[tokio::test]
+async fn a_second_re_evaluation_is_refused_busy() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    import(&db.pool, &account, &month_rows(0, 3))
+        .await
+        .unwrap()
+        .complete();
+
+    let _permit = recon_db::testing::re_evaluation_permit(account.firm).unwrap();
+    let refused = periods::re_evaluate(
+        &db.pool,
+        account.firm,
+        account.client,
+        account.id,
+        march(),
+        user,
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(periods::PeriodError::ReEvaluationBusy)),
+        "a second re-evaluation must be refused busy, got {refused:?}"
+    );
+    db.cleanup().await;
+}
+
+/// The permit outlives the deadline — held by the worker, not the caller's
+/// frame. Park the worker on the gate, let the caller's bound lapse, then a
+/// new re-evaluation is STILL busy; releasing the gate lets the worker see the
+/// expired deadline and free the permit. Under the old shape (the permit in
+/// the caller's `_permit`), the second call proceeds the moment the timeout
+/// fires — the orphan keeps burning while the next evaluation starts.
+#[tokio::test]
+async fn a_timed_out_evaluation_keeps_its_permit_until_the_worker_ends() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    import(&db.pool, &account, &month_rows(0, 3))
+        .await
+        .unwrap()
+        .complete();
+
+    let gate = recon_db::testing::EvalGate::install(account.firm, account.client);
+    let (pool, firm, client, account_id) =
+        (db.pool.clone(), account.firm, account.client, account.id);
+    let first = tokio::spawn(async move {
+        periods::re_evaluate_within(
+            &pool,
+            firm,
+            client,
+            account_id,
+            march(),
+            user,
+            Duration::from_millis(200),
+        )
+        .await
+    });
+    // Deterministic: the worker parked itself inside the closure — the permit
+    // is provably in its hands, not the caller's. The barrier waits on a
+    // blocking thread: this test's runtime is current-thread, so waiting here
+    // would starve the spawned task before it ever reached the gate.
+    let waiter = gate.clone();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::task::spawn_blocking(move || waiter.wait_arrived()),
+    )
+    .await
+    .expect("the evaluation worker never reached the gate")
+    .unwrap();
+    let refused = first.await.unwrap();
+    assert!(
+        matches!(refused, Err(periods::PeriodError::EvaluationTooLarge)),
+        "the parked evaluation must lapse by deadline, got {refused:?}"
+    );
+
+    // The caller's timeout fired — but the worker still holds the permit.
+    let second = periods::re_evaluate(
+        &db.pool,
+        account.firm,
+        account.client,
+        account.id,
+        march(),
+        user,
+    )
+    .await;
+    assert!(
+        matches!(second, Err(periods::PeriodError::ReEvaluationBusy)),
+        "while the worker still runs the slot stays taken, got {second:?}"
+    );
+
+    // Release: the worker's own deadline check fires and the permit frees.
+    gate.release().await;
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if recon_db::testing::re_evaluation_permit(account.firm).is_ok() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the released worker never freed the firm's permit"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    db.cleanup().await;
+}
+
+/// The deadline is enforced inside the worker, not only by the caller's
+/// timeout: a worker started with an already-expired deadline stops on its
+/// first line check instead of scanning to the end.
+#[tokio::test]
+async fn an_evaluation_past_its_deadline_stops_instead_of_scanning() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    import(&db.pool, &account, &month_rows(0, 3))
+        .await
+        .unwrap()
+        .complete();
+    let lines = sqlx::query(
+        "SELECT id, narration_norm, counterparty_norm, amount_minor, account_id
+           FROM recon.statement_lines WHERE firm_id = $1 ORDER BY row_no",
+    )
+    .bind(account.firm.as_uuid())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(lines.len(), 3);
+
+    let (predicate, action) = fee_rule();
+    let compiled = recon_domain::rule::CompiledPredicate::compile(&predicate, &action).unwrap();
+    let permit = std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .unwrap();
+    let timed_out = periods::run_evaluation_for_test(
+        account.firm,
+        account.client,
+        vec![(Uuid::now_v7(), 1, compiled, action)],
+        &lines,
+        std::time::Instant::now(),
+        permit,
+    )
+    .await
+    .unwrap();
+    assert!(timed_out, "the worker itself must stop at the deadline");
+    db.cleanup().await;
+}
+
+/// The budget counts NFA states, not rules (S2-B): one regex whose NFA carries
+/// S states costs S× every searched byte — under the old bytes × rule-count
+/// bound this evaluation is admitted, under the states bound it refuses by name.
+#[tokio::test]
+async fn an_evaluation_budget_counts_nfa_states_not_rules() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+
+    let predicate = RulePredicate {
+        narration: Some(TextMatch {
+            op: TextOp::Regex,
+            value: "(a|b)*(abb|bab|aba){8}".to_owned(),
+        }),
+        ..RulePredicate::default()
+    };
+    let action = RuleAction::Exclude {
+        reason: "out_of_scope".to_owned(),
+    };
+    let compiled = recon_domain::rule::CompiledPredicate::compile(&predicate, &action).unwrap();
+    let states = compiled.work_states();
+    assert!(
+        states >= 2,
+        "a regex must carry real NFA states, got {states}"
+    );
+
+    // One fabricated row whose narration is just past the states budget but
+    // inside the old count budget: bytes × states > cap ≥ bytes × 1 rule.
+    let bytes = (recon_domain::rule::MAX_EVALUATION_WORK_BYTES / states as u64) + 1;
+    assert!(bytes <= recon_domain::rule::MAX_EVALUATION_WORK_BYTES);
+    let lines = sqlx::query(
+        "SELECT gen_random_uuid() AS id, repeat('x', $1::int) AS narration_norm,
+                NULL::text AS counterparty_norm, -100::bigint AS amount_minor,
+                $2::uuid AS account_id",
+    )
+    .bind(i64::try_from(bytes).unwrap())
+    .bind(account.id.as_uuid())
+    .fetch_all(&db.pool)
+    .await
+    .unwrap();
+
+    let permit = std::sync::Arc::new(tokio::sync::Semaphore::new(1))
+        .try_acquire_owned()
+        .unwrap();
+    let refused = periods::run_evaluation_for_test(
+        account.firm,
+        account.client,
+        vec![(Uuid::now_v7(), 1, compiled, action)],
+        &lines,
+        std::time::Instant::now() + Duration::from_secs(60),
+        permit,
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(periods::PeriodError::EvaluationTooLarge)),
+        "bytes × NFA states over the cap must refuse by name, got {refused:?}"
+    );
+    db.cleanup().await;
+}
+
+/// The flip's exclusion pass has the same in-worker deadline: with the bound
+/// already lapsed the search refuses `EvaluationTooLarge` instead of scanning
+/// the import's lines inside the account-locked transaction.
+#[tokio::test]
+async fn an_exclusion_search_past_its_deadline_is_refused() {
+    let db = TestDb::new().await;
+    let account = tenant(&db.pool).await;
+    let user = owner(&db.pool, account.firm, "owner").await;
+    let imported = import(&db.pool, &account, &month_rows(0, 3))
+        .await
+        .unwrap()
+        .complete();
+    let (predicate, action) = fee_rule();
+    let rule = rules::create(
+        &db.pool,
+        account.firm,
+        account.client,
+        user,
+        "bank fees",
+        &predicate,
+        &action,
+    )
+    .await
+    .unwrap();
+    rules::approve(
+        &db.pool,
+        account.firm,
+        account.client,
+        rule.id,
+        1,
+        user,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let mut tx = recon_db::decisions::DecisionTx::begin(&db.pool, account.firm, account.client)
+        .await
+        .unwrap();
+    let refused = rules::apply_exclusions_within(
+        &mut tx,
+        account.firm,
+        account.client,
+        imported.id,
+        Duration::ZERO,
+    )
+    .await;
+    assert!(
+        matches!(refused, Err(recon_db::DbError::EvaluationTooLarge)),
+        "a lapsed exclusion deadline must refuse by name, got {refused:?}"
+    );
+    tx.rollback().await.unwrap();
+    db.cleanup().await;
+}
