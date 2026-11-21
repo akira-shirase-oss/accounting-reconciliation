@@ -1446,6 +1446,13 @@ async fn a_re_evaluation_does_not_stall_writes_to_the_month() {
     );
 }
 
+/// S2-C: a proof that cannot be true by accident. The write is a real
+/// `statement_lines` UPDATE — a `row_version` bump, legal without a decision —
+/// so 0012's `statement_lines_period_guard_status` runs the transition-table
+/// `FOR KEY SHARE` on the period. While the period is held `FOR UPDATE` the
+/// spawned write must be unfinished AND visible in a `Lock` wait — the
+/// assertions name the lock state, not the elapsed clock, so they cannot pass
+/// on a write that never waited.
 #[tokio::test]
 async fn a_period_write_waits_while_the_months_lock_is_held() {
     let db = TestDb::new().await;
@@ -1455,19 +1462,6 @@ async fn a_period_write_waits_while_the_months_lock_is_held() {
         .unwrap()
         .complete();
     let line = lines_in(&db.pool, &account, "unreviewed").await[0];
-
-    // Baseline: resolving the line's period on the unlocked row is
-    // milliseconds. Without the FOR KEY SHARE the held call below takes the
-    // same time — it would check the period status without waiting on it.
-    let start = std::time::Instant::now();
-    sqlx::query("SELECT recon.periods_lock_lines($1, $2::uuid[])")
-        .bind(account.firm.as_uuid())
-        .bind(vec![line])
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    let baseline = start.elapsed();
-    assert!(baseline < Duration::from_millis(500), "{baseline:?}");
 
     let mut hold = db.pool.begin().await.unwrap();
     sqlx::query(
@@ -1482,25 +1476,53 @@ async fn a_period_write_waits_while_the_months_lock_is_held() {
     .fetch_one(&mut *hold)
     .await
     .unwrap();
-    let start = std::time::Instant::now();
+
+    // The real write: only `status`/`row_version` are mutable, and a version
+    // bump fires the AFTER UPDATE period guard like every production writer.
     let write = tokio::spawn({
         let pool = db.pool.clone();
         async move {
-            sqlx::query("SELECT recon.periods_lock_lines($1, $2::uuid[])")
-                .bind(account.firm.as_uuid())
-                .bind(vec![line])
-                .execute(&pool)
-                .await
+            sqlx::query(
+                "UPDATE recon.statement_lines SET row_version = row_version + 1
+                  WHERE firm_id = $1 AND id = $2",
+            )
+            .bind(account.firm.as_uuid())
+            .bind(line)
+            .execute(&pool)
+            .await
         }
     });
-    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    // The write must be unfinished while the lock is held — and the waiter
+    // must be observable as a Lock wait, not just assumed from timing. This
+    // test's database is private to it, so the only Lock waiter inside is the
+    // spawned write.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let lock_wait_seen = loop {
+        assert!(
+            !write.is_finished(),
+            "the statement_lines write finished without waiting on the held period"
+        );
+        let waiter: Option<(String, String)> = sqlx::query_as(
+            "SELECT wait_event_type, wait_event FROM pg_stat_activity
+              WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_optional(&db.pool)
+        .await
+        .unwrap();
+        if let Some(w) = waiter {
+            break w;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write never showed a Lock wait on the held period"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(lock_wait_seen.0, "Lock");
+
     hold.commit().await.unwrap();
     write.await.unwrap().unwrap();
-    let elapsed = start.elapsed();
-    assert!(
-        elapsed >= Duration::from_millis(700),
-        "the period write did not wait on the month's lock ({elapsed:?} vs baseline {baseline:?})"
-    );
 }
 
 /// One guarded write: refused while the month is closed, accepted once its own
