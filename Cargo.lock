@@ -1549,6 +1549,7 @@ dependencies = [
  "recon-domain",
  "recon-import",
  "recon-match",
+ "recon-model",
  "reqwest",
  "serde",
  "serde_json",

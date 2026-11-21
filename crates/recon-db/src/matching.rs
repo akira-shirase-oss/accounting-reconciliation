@@ -115,6 +115,15 @@ pub enum Decided {
         /// The candidates behind it, nearest first.
         candidates: Vec<DocumentId>,
     },
+    /// A model answer the validator accepted (D-016): balanced and inside the
+    /// candidate set it was given. It can only ever be a proposal — a person's
+    /// recorded approval is what commits it.
+    ModelProposal {
+        /// The balanced match the answer proposed.
+        matched: BalancedMatch,
+        /// The prompt version the answer answered, recorded on the proposal.
+        prompt_version: String,
+    },
 }
 
 /// A line and its outcome at snapshot position `seq`.
@@ -654,11 +663,25 @@ struct PendingDecision {
 struct MatchPlan<'a> {
     id: Uuid,
     line: LineId,
-    tier: Tier,
+    tier: &'static str,
     matched: &'a BalancedMatch,
     score: ScoreBreakdown,
     commit: bool,
+    /// `proposals.actor` ('engine' or 'model').
+    actor: &'static str,
+    /// The prompt version a model proposal records; `None` on engine rows.
+    prompt_version: Option<&'a str>,
 }
+
+/// A model proposal carries no engine score: the breakdown is all-zero and the
+/// proposal row's actor says who proposed it (D-016's model label).
+const NO_SCORE: ScoreBreakdown = ScoreBreakdown {
+    exact_amount: 0,
+    exact_reference: 0,
+    counterparty: 0,
+    date_proximity: 0,
+    uniqueness: 0,
+};
 
 fn tier_code(tier: Tier) -> &'static str {
     match tier {
@@ -757,10 +780,29 @@ pub async fn commit_chunk(
                 plans.push(MatchPlan {
                     id: Uuid::now_v7(),
                     line: d.line,
-                    tier: *tier,
+                    tier: tier_code(*tier),
                     matched,
                     score: *score,
                     commit: *commit,
+                    actor: "engine",
+                    prompt_version: None,
+                });
+            }
+            Decided::ModelProposal {
+                matched,
+                prompt_version,
+            } => {
+                report.proposed = report.proposed.saturating_add(1);
+                line_updates.push((d.line.as_uuid(), "proposed"));
+                plans.push(MatchPlan {
+                    id: Uuid::now_v7(),
+                    line: d.line,
+                    tier: "model",
+                    matched,
+                    score: NO_SCORE,
+                    commit: false,
+                    actor: "model",
+                    prompt_version: Some(prompt_version),
                 });
             }
             Decided::Exception { .. } => {
@@ -794,7 +836,7 @@ pub async fn commit_chunk(
         .bind(lease.client.as_uuid())
         .bind(lease.id)
         .bind(plans.iter().map(|p| p.id).collect::<Vec<_>>())
-        .bind(plans.iter().map(|p| tier_code(p.tier)).collect::<Vec<_>>())
+        .bind(plans.iter().map(|p| p.tier).collect::<Vec<_>>())
         .bind(
             plans
                 .iter()
@@ -927,13 +969,14 @@ pub async fn commit_chunk(
             sqlx::query(
                 "INSERT INTO recon.proposals
                      (firm_id, id, client_id, line_id, match_id, job_id, actor,
-                      engine_version, candidates)
-                 SELECT $1, u.id, $2, u.line, u.m, $3, 'engine', $4,
+                      engine_version, prompt_version, candidates)
+                 SELECT $1, u.id, $2, u.line, u.m, $3, u.actor, $4, u.pv,
                         coalesce((SELECT pg_catalog.array_agg(v::uuid)
                            FROM pg_catalog.jsonb_array_elements_text(u.c) AS v), '{}'::uuid[])
                    FROM ROWS FROM (pg_catalog.unnest($5::uuid[]), pg_catalog.unnest($6::uuid[]),
-                         pg_catalog.unnest($7::uuid[]), pg_catalog.unnest($8::jsonb[]))
-                        AS u(id, line, m, c)",
+                         pg_catalog.unnest($7::uuid[]), pg_catalog.unnest($8::jsonb[]),
+                         pg_catalog.unnest($9::text[]), pg_catalog.unnest($10::text[]))
+                        AS u(id, line, m, c, actor, pv)",
             )
             .bind(lease.firm.as_uuid())
             .bind(lease.client.as_uuid())
@@ -956,6 +999,8 @@ pub async fn commit_chunk(
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| DbError::Inconsistent(format!("candidates: {e}")))?,
             )
+            .bind(open.iter().map(|p| p.actor).collect::<Vec<_>>())
+            .bind(open.iter().map(|p| p.prompt_version).collect::<Vec<_>>())
             .execute(&mut *tx)
             .await?;
         }
@@ -1055,7 +1100,20 @@ pub async fn commit_chunk(
         let (match_state, line_state, actor, reason) = if p.commit {
             ("committed", "matched", ActorKind::Rule, "auto_commit")
         } else {
-            ("proposed", "proposed", ActorKind::Engine, "engine_proposal")
+            (
+                "proposed",
+                "proposed",
+                if p.actor == "model" {
+                    ActorKind::Model
+                } else {
+                    ActorKind::Engine
+                },
+                if p.actor == "model" {
+                    "model_proposal"
+                } else {
+                    "engine_proposal"
+                },
+            )
         };
         pending.push(PendingDecision {
             subject_kind: recon_domain::decision::SubjectKind::Match,
@@ -1063,13 +1121,15 @@ pub async fn commit_chunk(
             from_state: None,
             to_state: match_state,
             actor_kind: actor,
-            actor_ref: engine.clone(),
-            reason_code: tier_code(p.tier).to_owned(),
+            actor_ref: p
+                .prompt_version
+                .map_or_else(|| engine.clone(), str::to_owned),
+            reason_code: p.tier.to_owned(),
             evidence: evidence(&MatchEvidence {
                 matched: p.id,
                 job: lease.id,
                 engine: engine.as_str(),
-                tier: tier_code(p.tier),
+                tier: p.tier,
                 four_eyes: p.matched.needs_four_eyes(),
                 score: p.score.total(),
                 lines: &line_allocs,
@@ -1090,7 +1150,7 @@ pub async fn commit_chunk(
                 job: lease.id,
                 engine: engine.as_str(),
                 matched: Some(p.id),
-                tier: Some(tier_code(p.tier)),
+                tier: Some(p.tier),
                 score: Some(p.score.total()),
                 kind: None,
                 candidates: None,
@@ -1256,4 +1316,68 @@ pub async fn fail(pool: &PgPool, lease: &JobLease, code: &'static str) -> Result
         return Err(DbError::LeaseLost);
     }
     Ok(())
+}
+
+/// A firm's model opt-in record (D-016): `None` means model use is off — no
+/// request may be built and no call may be made.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ModelUse {
+    /// The provider the firm agreed to (e.g. an adapter name and endpoint class).
+    pub provider: String,
+    /// The data-use terms the owner accepted for the provider.
+    pub data_use_terms: String,
+    /// The user id that turned it on.
+    pub enabled_by: String,
+    /// When it was turned on (ISO 8601).
+    pub enabled_at: String,
+}
+
+/// The firm's model opt-in, if an owner has recorded one.
+pub async fn model_opt_in(pool: &PgPool, firm: FirmId) -> Result<Option<ModelUse>, DbError> {
+    let raw: Option<serde_json::Value> =
+        sqlx::query_scalar("SELECT model_use FROM recon.firms WHERE id = $1")
+            .bind(firm.as_uuid())
+            .fetch_one(pool)
+            .await?;
+    raw.map(|v| {
+        serde_json::from_value(v).map_err(|e| DbError::Inconsistent(format!("model_use: {e}")))
+    })
+    .transpose()
+}
+
+/// Records or clears the firm's model opt-in. Callers (the owner route) write
+/// their own decision; this is the storage half.
+pub async fn set_model_opt_in(
+    pool: &PgPool,
+    firm: FirmId,
+    model_use: Option<&ModelUse>,
+) -> Result<(), DbError> {
+    let raw = model_use
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|e| DbError::Inconsistent(format!("model_use: {e}")))?;
+    sqlx::query("UPDATE recon.firms SET model_use = $2 WHERE id = $1")
+        .bind(firm.as_uuid())
+        .bind(raw)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Charges one model call against the firm's monthly counter, atomically under
+/// the cap: `false` — and no call may be made — when the cap is already spent.
+pub async fn model_call_charge(pool: &PgPool, firm: FirmId, cap: i64) -> Result<bool, DbError> {
+    let charged = sqlx::query_scalar::<_, i64>(
+        "INSERT INTO recon.model_calls (firm_id, month, calls)
+         VALUES ($1, pg_catalog.date_trunc('month', pg_catalog.now())::date, 1)
+         ON CONFLICT (firm_id, month) DO UPDATE
+            SET calls = model_calls.calls + 1
+          WHERE model_calls.calls < $2
+         RETURNING calls",
+    )
+    .bind(firm.as_uuid())
+    .bind(cap)
+    .fetch_optional(pool)
+    .await?;
+    Ok(charged.is_some())
 }

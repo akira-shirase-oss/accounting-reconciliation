@@ -217,6 +217,10 @@ async fn drive(
     clippy::too_many_arguments,
     reason = "one deadline-bounded stretch; the parts share no natural owner"
 )]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the drive is one linear pipeline: engine, consult, fenced chunk commits"
+)]
 async fn drive_engine_and_commit(
     state: &AppState,
     lease: &JobLease,
@@ -235,6 +239,8 @@ async fn drive_engine_and_commit(
     let pool = &state.pool;
     let faults = state.faults.clone();
     let engine_started = std::time::Instant::now();
+    let consult_lines = engine_lines.clone();
+    let consult_docs = engine_docs.clone();
     let run = tokio::task::spawn_blocking(move || {
         faults.reached_blocking(crate::faults::FaultPoint::MatchEngine);
         recon_match::run(&engine_lines, &engine_docs, &settings)
@@ -251,6 +257,16 @@ async fn drive_engine_and_commit(
         .await
         .map_err(|e| Step::db(&e))?
         .cursor;
+    let mut model_outcomes = consult_model(
+        state,
+        lease,
+        &consult_lines,
+        &consult_docs,
+        &run.outcomes,
+        &seqs,
+        cursor,
+    )
+    .await?;
     let mut decided: Vec<DecidedLine> = Vec::with_capacity(matching::CHUNK_LINES);
     let mut reports = ChunkReport::default();
     let mut chunks = 0_u32;
@@ -266,7 +282,9 @@ async fn drive_engine_and_commit(
         decided.push(DecidedLine {
             seq: *seq,
             line: *line_id,
-            outcome: translate(outcome),
+            outcome: model_outcomes
+                .remove(line_id)
+                .unwrap_or_else(|| translate(outcome)),
         });
         if decided.len() == matching::CHUNK_LINES {
             let chunk_started = std::time::Instant::now();
@@ -428,4 +446,223 @@ fn engine_settings(pinned: &matching::JobSettings) -> Result<recon_match::Settin
         tolerances,
         ..recon_match::Settings::default()
     })
+}
+
+/// The exception kinds a model may see: the ones where file text can pick
+/// inside a known candidate set. `no_candidate` has nothing to pick,
+/// `cross_currency` is refused by the validator anyway, and dedup/`source_changed`
+/// are not the model's call.
+const MODEL_ELIGIBLE: [recon_domain::line::ExceptionKind; 3] = [
+    recon_domain::line::ExceptionKind::MultipleCandidates,
+    recon_domain::line::ExceptionKind::NarrationNeeded,
+    recon_domain::line::ExceptionKind::AmountMismatch,
+];
+
+/// The D-016 consult: for each eligible exception the opted-in firm gets one
+/// bounded, budgeted call whose validated answer becomes a proposal — never a
+/// commit. Failures leave the line an exception with a named reason
+/// (`model_unavailable`, `model_budget_exhausted`); a declined or refused answer
+/// leaves it the ambiguity it was.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "one consult pass over the engine's outputs"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "the consult is one bounded pass: gate, candidates, budgets, call, validate"
+)]
+async fn consult_model(
+    state: &AppState,
+    lease: &JobLease,
+    lines: &[recon_match::LineInput],
+    docs: &[recon_match::DocumentInput],
+    outcomes: &BTreeMap<LineId, recon_match::Outcome>,
+    seqs: &BTreeMap<LineId, i64>,
+    cursor: i64,
+) -> Result<std::collections::HashMap<LineId, Decided>, Step> {
+    let mut out = std::collections::HashMap::new();
+    let (Some(model), opt_in) = (
+        state.model.as_ref(),
+        matching::model_opt_in(&state.pool, lease.firm)
+            .await
+            .map_err(|e| Step::db(&e))?,
+    ) else {
+        return Ok(out);
+    };
+    // Both gates must hold: a configured adapter AND the firm's opt-in record.
+    let Some(_opt) = opt_in else {
+        return Ok(out);
+    };
+    let line_by_id: std::collections::HashMap<LineId, &recon_match::LineInput> =
+        lines.iter().map(|l| (l.id, l)).collect();
+    let doc_by_id: std::collections::HashMap<
+        recon_domain::DocumentId,
+        &recon_match::DocumentInput,
+    > = docs.iter().map(|d| (d.id, d)).collect();
+    let mut calls = 0_u64;
+    for (line_id, outcome) in outcomes {
+        let recon_match::Outcome::Exception { kind, candidates } = outcome else {
+            continue;
+        };
+        if seqs.get(line_id).is_none_or(|seq| *seq <= cursor) || !MODEL_ELIGIBLE.contains(kind) {
+            continue;
+        }
+        let Some(line) = line_by_id.get(line_id) else {
+            continue;
+        };
+        let mut cands = Vec::new();
+        let mut in_set = true;
+        for id in candidates {
+            match doc_by_id.get(id) {
+                Some(d) => cands.push(recon_model::Candidate {
+                    id: d.id,
+                    amount: d.open_amount,
+                    // The bound is a magnitude: the validator compares a positive
+                    // allocation against it.
+                    open: {
+                        let Ok(m) = recon_domain::Money::new(
+                            d.open_amount.minor().abs(),
+                            d.open_amount.currency(),
+                        ) else {
+                            in_set = false;
+                            continue;
+                        };
+                        m
+                    },
+                    date: d.due_date.unwrap_or(d.issue_date),
+                    kind: d.kind,
+                    reference: recon_model::Data(d.number_norm.clone().unwrap_or_default()),
+                    counterparty: d.counterparty_norm.clone().map(recon_model::Data),
+                    excerpt: None,
+                }),
+                None => in_set = false,
+            }
+        }
+        if !in_set || cands.is_empty() {
+            continue;
+        }
+        // The budgets: the job's call cap, then the firm's monthly counter —
+        // either spent names `model_budget_exhausted` and no call is made.
+        calls = calls.saturating_add(1);
+        if calls > state.config.model_job_calls
+            || !matching::model_call_charge(&state.pool, lease.firm, state.config.model_month_calls)
+                .await
+                .map_err(|e| Step::db(&e))?
+        {
+            out.insert(
+                *line_id,
+                Decided::Exception {
+                    kind: recon_domain::line::ExceptionKind::ModelBudgetExhausted,
+                    candidates: candidates.clone(),
+                },
+            );
+            continue;
+        }
+        let request = recon_model::ProposeRequest {
+            prompt_version: state.config.model_prompt.clone(),
+            line: recon_model::LineFacts {
+                id: line.id,
+                booking_date: line.booking_date,
+                amount: line.amount,
+                narration: recon_model::Data(line.narration_norm.clone()),
+                counterparty: line.counterparty_norm.clone().map(recon_model::Data),
+            },
+            candidates: cands,
+        };
+        // D-016: a 20 s deadline per call, at most two retries for transient
+        // failures — the third strike names `model_unavailable`.
+        let mut answer = None;
+        for _ in 0..3 {
+            match tokio::time::timeout(state.config.model_call_deadline, model.propose(&request))
+                .await
+            {
+                Ok(Ok(a)) => {
+                    answer = Some(a);
+                    break;
+                }
+                Ok(Err(recon_model::ProposeError::Budget)) => {
+                    out.insert(
+                        *line_id,
+                        Decided::Exception {
+                            kind: recon_domain::line::ExceptionKind::ModelBudgetExhausted,
+                            candidates: candidates.clone(),
+                        },
+                    );
+                    break;
+                }
+                Ok(Err(_)) | Err(_) => {}
+            }
+        }
+        if out.contains_key(line_id) {
+            continue;
+        }
+        let Some(answer) = answer else {
+            out.insert(
+                *line_id,
+                Decided::Exception {
+                    kind: recon_domain::line::ExceptionKind::ModelUnavailable,
+                    candidates: candidates.clone(),
+                },
+            );
+            continue;
+        };
+        let decided = match recon_model::validate(&request, &answer) {
+            Ok(recon_model::Validated::Proposal(p)) => {
+                // The validator's allocations and residual are magnitudes; the
+                // match carries them at the line's sign (D-007's bank-side sign),
+                // with the residual recomputed as the exact balancing difference.
+                let sign = line.amount.minor().signum();
+                let currency = line.amount.currency();
+                let documents: Vec<recon_domain::matching::DocumentAllocation> = p
+                    .allocations
+                    .iter()
+                    .map(|a| {
+                        Ok(recon_domain::matching::DocumentAllocation {
+                            document: a.document,
+                            amount: recon_domain::Money::new(
+                                a.amount.minor().saturating_mul(sign),
+                                currency,
+                            )?,
+                        })
+                    })
+                    .collect::<Result<_, recon_domain::MoneyError>>()
+                    .map_err(|_| Step::Failed("model_amount"))?;
+                let covered: i64 = documents.iter().map(|a| a.amount.minor()).sum();
+                let gap = line.amount.minor().saturating_sub(covered);
+                let residuals = match (p.residual, gap) {
+                    (Some(r), _) => {
+                        vec![recon_domain::matching::Residual {
+                            code: r.code,
+                            amount: recon_domain::Money::new(gap, currency)
+                                .map_err(|_| Step::Failed("model_amount"))?,
+                        }]
+                    }
+                    (None, 0) => Vec::new(),
+                    (None, _) => {
+                        // The validator balances answers; a residual it did not
+                        // name must not be invented — the line stays an exception.
+                        continue;
+                    }
+                };
+                recon_domain::matching::BalancedMatch::new(
+                    vec![recon_domain::matching::LineAllocation {
+                        line: *line_id,
+                        amount: line.amount,
+                    }],
+                    documents,
+                    residuals,
+                )
+                .ok()
+                .map(|matched| Decided::ModelProposal {
+                    matched,
+                    prompt_version: request.prompt_version.clone(),
+                })
+            }
+            _ => None,
+        };
+        if let Some(d) = decided {
+            out.insert(*line_id, d);
+        }
+    }
+    Ok(out)
 }

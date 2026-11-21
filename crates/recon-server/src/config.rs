@@ -63,6 +63,15 @@ pub struct Config {
     pub matching_deadline_max: Duration,
     /// Most matching workers in flight; a start without one is `503`.
     pub matching_concurrency: usize,
+    /// Model calls one job may make before the rest are `model_budget_exhausted`
+    /// (D-016's per-job budget).
+    pub model_job_calls: u64,
+    /// The firm's monthly model-call cap (D-016's monthly cap).
+    pub model_month_calls: i64,
+    /// One model call's deadline (D-016's 20 s).
+    pub model_call_deadline: Duration,
+    /// The prompt version recorded on every model proposal (D-016).
+    pub model_prompt: String,
     /// How long shutdown waits for requests in flight.
     pub drain_timeout: Duration,
     /// Longest a connection may take to send a request head, and longest it may sit idle
@@ -105,6 +114,10 @@ impl fmt::Debug for Config {
             )
             .field("matching_deadline_max", &self.matching_deadline_max)
             .field("matching_concurrency", &self.matching_concurrency)
+            .field("model_job_calls", &self.model_job_calls)
+            .field("model_month_calls", &self.model_month_calls)
+            .field("model_call_deadline", &self.model_call_deadline)
+            .field("model_prompt", &self.model_prompt)
             .field("drain_timeout", &self.drain_timeout)
             .field("header_read_timeout", &self.header_read_timeout)
             .field("max_connections", &self.max_connections)
@@ -163,11 +176,32 @@ impl Config {
             86_400_000,
         );
         let drain_timeout = millis("RECON_DRAIN_MS", 30_000, 0, 600_000);
+        let model_call_deadline = millis("RECON_MODEL_CALL_MS", 20_000, 100, 120_000);
+        let model_job_calls = get("RECON_MODEL_JOB_CALLS").map(|v| v.parse::<u64>());
+        let model_month_calls = get("RECON_MODEL_MONTH_CALLS").map(|v| v.parse::<i64>());
+        let model_prompt = get("RECON_MODEL_PROMPT").unwrap_or_else(|| "model-v1".into());
         let statement_timeout = millis("RECON_STATEMENT_TIMEOUT_MS", 10_000, 100, 600_000);
         let acquire_timeout = millis("RECON_DB_ACQUIRE_MS", 1_500, 50, 60_000);
         let header_read_timeout = millis("RECON_HEADER_READ_TIMEOUT_MS", 10_000, 100, 120_000);
         let write_stall = millis("RECON_WRITE_STALL_MS", 10_000, 100, 120_000);
         let connection_max_age = millis("RECON_CONNECTION_MAX_AGE_MS", 300_000, 1_000, 3_600_000);
+        let model_job_calls = match model_job_calls {
+            None => 200_u64,
+            Some(Ok(v)) => v,
+            Some(Err(e)) => {
+                problems.push(format!("RECON_MODEL_JOB_CALLS: {e}"));
+                200
+            }
+        };
+        let model_month_calls = match model_month_calls {
+            None => 10_000_i64,
+            Some(Ok(v)) => v,
+            Some(Err(e)) => {
+                problems.push(format!("RECON_MODEL_MONTH_CALLS: {e}"));
+                10_000
+            }
+        };
+
         if matching_deadline_min > matching_deadline_max {
             problems.push(
                 "RECON_MATCHING_DEADLINE_MS must not exceed RECON_MATCHING_DEADLINE_MAX_MS".into(),
@@ -253,6 +287,10 @@ impl Config {
             write_stall,
             max_requests_per_connection: usize::try_from(max_requests).unwrap_or(1_000),
             connection_max_age,
+            model_job_calls,
+            model_month_calls,
+            model_call_deadline,
+            model_prompt,
         })
     }
 

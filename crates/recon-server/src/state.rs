@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::faults::Faults;
 
 /// Everything a handler needs.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppState {
     /// The runtime role's pool.
     pub pool: PgPool,
@@ -26,6 +26,9 @@ pub struct AppState {
     pub match_permits: Arc<Semaphore>,
     /// Fault points (drills only).
     pub faults: Arc<Faults>,
+    /// The model port (D-016): `None` means no adapter is configured — a firm
+    /// opt-in alone makes no calls without one.
+    pub model: Option<Arc<dyn recon_model::Proposer>>,
     /// Cancelled when the process shuts down; spawned workers check it between chunks.
     /// The server replaces it with a child of its token (tests keep the fresh one).
     pub shutdown: tokio_util::sync::CancellationToken,
@@ -46,11 +49,30 @@ impl AppState {
             staging_budget: Arc::new(Semaphore::new(config.staging_budget_bytes / 1024)),
             config: Arc::new(config),
             faults: Arc::new(faults),
+            model: None,
             checked: Arc::new(AtomicBool::new(false)),
             shutdown: tokio_util::sync::CancellationToken::new(),
             db_ok_at: Arc::new(AtomicU64::new(0)),
             born: Instant::now(),
         }
+    }
+}
+
+impl std::fmt::Debug for AppState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppState")
+            .field("config", &self.config)
+            .field("model", &self.model.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl AppState {
+    /// Installs the model port (tests and the configured endpoint alike).
+    #[must_use]
+    pub fn with_model(mut self, model: Option<Arc<dyn recon_model::Proposer>>) -> Self {
+        self.model = model;
+        self
     }
 
     /// True once the startup check passed (safe role, this build's schema).

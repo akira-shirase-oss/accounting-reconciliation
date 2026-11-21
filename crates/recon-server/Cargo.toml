@@ -34,6 +34,7 @@ recon-db.workspace = true
 recon-domain.workspace = true
 recon-import.workspace = true
 recon-match.workspace = true
+recon-model.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
