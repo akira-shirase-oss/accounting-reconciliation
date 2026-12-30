@@ -49,7 +49,7 @@ SYNTHETIC_ARM = f"""{{
         }}"""
 
 CSRF_LINE = """    if !matches!(request.method(), &Method::GET | &Method::HEAD) && !csrf_ok(&request, &session) {"""
-CSRF_OFF = """    if !matches!(request.method(), &Method::GET | &Method::HEAD) && false {"""
+CSRF_OFF = """    if !matches!(request.method(), &Method::GET | &Method::HEAD) && { let _ = csrf_ok(&request, &session); false } {"""
 
 MUTANTS = {
     # The session gate lets an anonymous request straight through.
@@ -128,7 +128,7 @@ MUTANTS = {
     {
         return ApiError::from_db(&error).into_response();
     }""",
-        """    let _ = cookie_token(&request); // mutant: the session is kept""",
+        """    let _ = (cookie_token(&request), &state.pool); // mutant: the session is kept""",
     ),
     # Tenancy: the firm path check and the client assignment check both wave through.
     "another_firms_routes_answer_404_to_this_session": (
@@ -234,7 +234,7 @@ MUTANTS = {
             "a:{}",
             hex::encode(sha256(peer.ip().to_string().as_bytes()))
         ),""",
-        """        format!("a:{}", hex::encode(sha256(email.as_bytes()))),""",
+        """        format!("a:{}", hex::encode(sha256({ let _ = peer.ip(); email }.as_bytes()))),""",
     ),
     # Both size caps are gone — the declared-length precheck AND the streamed
     # decoder bound: a 50 MiB body walks in and imports.
@@ -246,7 +246,17 @@ MUTANTS = {
         "    let _ = declared; // mutant: no size cap",
         CSV,
         "            max_file_bytes: MAX_UPLOAD_BYTES,",
-        "            max_file_bytes: u64::MAX,",
+        "            max_file_bytes: MAX_UPLOAD_BYTES.saturating_mul(u64::MAX),",
+    ),
+    # The reset arm's discriminator gone: a refused connect (ConnectionRefused)
+    # reads the same as a refusal on the wire, so a dead server "passes".
+    "the_refusal_arm_does_not_accept_a_dead_server": (
+        "crates/recon-server/tests/attacks/bodies.rs",
+        "    if e.is_connect() || e.is_timeout() || !(e.is_request() || e.is_body()) {",
+        "    if e.is_timeout() {",
+        "crates/recon-server/tests/attacks/bodies.rs",
+        "| std::io::ErrorKind::ConnectionAborted",
+        "| std::io::ErrorKind::ConnectionAborted | std::io::ErrorKind::ConnectionRefused",
     ),
     # The body-idle deadline is out of the wake computation: a stalled body waits
     # for the lease-renewal/overall deadline instead of being refused at 408.
@@ -262,16 +272,16 @@ MUTANTS = {
         """    if !matches!(status.as_str(), "unreviewed" | "exception") {
         return Err(ReviewError::Conflict(
             "the line was already decided",
-            winner_of(&mut tx, firm, client, SubjectKind::Line, line.as_uuid()).await?,
+            winner_of(tx.tx_mut(), firm, client, SubjectKind::Line, line.as_uuid()).await?,
         ));
     }
     if version != expected_version {
         return Err(ReviewError::Conflict(
             "the line changed; reload it",
-            winner_of(&mut tx, firm, client, SubjectKind::Line, line.as_uuid()).await?,
+            winner_of(tx.tx_mut(), firm, client, SubjectKind::Line, line.as_uuid()).await?,
         ));
     }""",
-        """    let _ = version;""",
+        """    let _ = (version, expected_version);""",
         DB_REVIEW,
         """        "UPDATE recon.statement_lines SET status = 'excluded', row_version = row_version + 1
           WHERE firm_id = $1 AND id = $2 AND status IN ('unreviewed', 'exception')
